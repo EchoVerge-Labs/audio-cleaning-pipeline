@@ -1,0 +1,10 @@
+# Stage 2: sanity + corruption check
+audio_extensions: [".wav", ".mp3", ".m4a", ".opus"]
+
+# Files with RMS energy (of the normalized [-1, 1] waveform) below this are
+# treated as dead silence and dropped.
+silence_rms_threshold: 0.001
+
+manifest_path: "data/manifests/stage2_manifest.jsonl"
+dropped_log_path: "data/logs/stage2_dropped.jsonl"
+quarantine_dir: "data/quarantine/stage2"

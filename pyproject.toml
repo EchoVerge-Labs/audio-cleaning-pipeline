@@ -1,0 +1,33 @@
+[project]
+name = "audio-cleaning-pipeline"
+version = "0.1.0"
+description = "Sinhala/Tamil audio cleaning pipeline for self-supervised speech pretraining"
+requires-python = ">=3.11"
+dependencies = [
+    "soundfile>=0.13",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# Fallback decoder for formats libsndfile can't open (e.g. m4a/AAC).
+# Stages 4 (Silero VAD) and 7 (pyannote) already depend on torch, so this
+# is effectively required in the full pipeline environment.
+torch = ["torchaudio"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
