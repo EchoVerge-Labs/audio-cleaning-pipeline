@@ -1,0 +1,19 @@
+# Stage 5: speech vs music/noise
+# Reads the stage4 manifest and runs inaSpeechSegmenter over each clip to
+# classify it into speech/music/noise/no-energy spans -- stage4's VAD
+# detects voiced energy, not speech specifically, so rhythmic music or
+# sustained noise can still slip through as a "speech-shaped" clip. Drops
+# any clip whose speech proportion falls below min_speech_ratio; kept
+# clips are untouched audio, just annotated with the measured speech_ratio.
+
+manifest_path: "data/manifests/stage4_manifest.jsonl"
+output_manifest_path: "data/manifests/stage5_manifest.jsonl"
+dropped_log_path: "data/logs/stage5_dropped.jsonl"
+
+# Minimum fraction of a clip's duration that must be classified speech
+# (vs. music/noise/no-energy) to keep it.
+min_speech_ratio: 0.5
+
+# inaSpeechSegmenter tuning, passed through to Segmenter().
+vad_engine: "smn"       # speech/music/noise (no gender split)
+detect_gender: false    # we only need the speech/music/noise split, not male/female

@@ -1,5 +1,5 @@
 # Pinned, reproducible install for the full project: core pipeline
-# (stages 1-4), stage1's Google Drive access, the Streamlit frontend
+# (stages 1-5), stage1's Google Drive access, the Streamlit frontend
 # (app/streamlit_app.py), and dev/test tooling. Install with:
 #   pip install -r requirements.txt
 #
@@ -8,10 +8,23 @@
 #
 # torchaudio + silero-vad (stage2's fallback decoder for formats libsndfile
 # can't open, e.g. m4a; stage4's VAD model; also needed by future stage7)
-# are deliberately left out and unpinned below -- torch ships separate CPU
-# vs CUDA-version wheels, so a single version+hash pin here would be wrong
-# for anyone not on the exact hardware/CUDA setup this file was generated
-# on. Stage4 will not run without them installed.
+# and inaSpeechSegmenter (stage5's speech/music/noise classifier, pulls in
+# TensorFlow) are installed below but deliberately left version-unpinned --
+# both torch and TensorFlow ship separate CPU vs CUDA-version wheels, so a
+# single version+hash pin here would be wrong for anyone not on the exact
+# hardware/CUDA setup this file was generated on.
+#
+# The --extra-index-url below points torch/torchaudio at PyTorch's CPU-only
+# wheels (what's actually installed in this project's .venv) instead of
+# defaulting to the CUDA build, which otherwise pulls several GB of
+# nvidia-cu12-* packages even on a machine with no GPU. If you do have a
+# CUDA GPU and want to use it, drop this line and follow the install
+# command for your CUDA version from https://pytorch.org/get-started/locally/
+# instead. inaSpeechSegmenter isn't affected by this -- it pins
+# tensorflow[and-cuda] itself, so it'll still pull the CUDA extras; that's
+# harmless (just heavier) on a CPU-only machine, TensorFlow falls back to
+# CPU at runtime if no compatible GPU is found.
+--extra-index-url https://download.pytorch.org/whl/cpu
 
 # --- core (soundfile, numpy, pyyaml, pyloudnorm + their deps) ---
 soundfile==0.14.0
@@ -87,6 +100,9 @@ uvicorn==0.52.1
 watchdog==6.0.0
 websockets==16.1.1
 
-# --- optional: stage2 fallback decoder / stage4 VAD / future stage7 (unpinned, see note above) ---
-# torchaudio
-# silero-vad
+# --- stage2 fallback decoder / stage4 VAD / future stage7 (unpinned, see note above) ---
+torchaudio
+silero-vad
+
+# --- stage5 speech/music/noise classifier (unpinned, see note above) ---
+inaSpeechSegmenter

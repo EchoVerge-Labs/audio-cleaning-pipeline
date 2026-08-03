@@ -3,12 +3,12 @@
 Run with: streamlit run app/streamlit_app.py
 
 Takes either a Google Drive folder link (stage1 dedup -> stage2 -> stage3
--> stage4) or a zip of audio files (stage1 is skipped -- its dedup keys
-off scraped Drive filenames, which a zip upload has no reason to follow --
-straight into stage2 -> stage3 -> stage4). Each pipeline stage is shown
-live as pending, running, completed, skipped, or failed; stages 5-9 are
-visible but marked not-yet-implemented, and stage 10 is the human
-spot-check step, which this app doesn't automate.
+-> stage4 -> stage5) or a zip of audio files (stage1 is skipped -- its
+dedup keys off scraped Drive filenames, which a zip upload has no reason
+to follow -- straight into stage2 -> stage3 -> stage4 -> stage5). Each
+pipeline stage is shown live as pending, running, completed, skipped, or
+failed; stages 6-9 are visible but marked not-yet-implemented, and stage
+10 is the human spot-check step, which this app doesn't automate.
 
 Each implemented stage also gets a "Rerun" button so a later stage (e.g.
 stage4's segmentation config) can be re-tuned and re-run on its own,
@@ -49,6 +49,8 @@ st.caption("Clean scraped YouTube audio into a versioned corpus for self-supervi
 if "run_state" not in st.session_state:
     st.session_state.run_state = None
 
+LAST_IMPLEMENTED_STAGE = max((s for s in STAGES if s.implemented), key=lambda s: s.number)
+
 
 def _pending_stage_status() -> dict:
     return {s.key: {"state": "pending", "summary": None, "message": None} for s in STAGES}
@@ -62,10 +64,21 @@ def _count_jsonl(path: Path) -> int:
 
 def _stage_output_manifest_path(config: dict) -> Path:
     # stage1/stage2 write their output to "manifest_path" (they have no
-    # upstream manifest); stage3/stage4 read "manifest_path" as input and
-    # write "output_manifest_path".
+    # upstream manifest); stage3+ read "manifest_path" as input and write
+    # "output_manifest_path".
     key = "output_manifest_path" if "output_manifest_path" in config else "manifest_path"
     return Path(config[key])
+
+
+def _last_done_stage(run_state: dict):
+    """The furthest-along implemented stage currently marked done, for the
+    final-manifest preview -- so the preview always reflects the last
+    stage actually implemented instead of a hardcoded stage number."""
+    done = None
+    for stage in STAGES:
+        if stage.implemented and run_state["stage_status"][stage.key]["state"] == "done":
+            done = stage
+    return done
 
 
 def _sync_stage_status_from_disk(run_state: dict) -> None:
@@ -227,7 +240,10 @@ if run_clicked:
         placeholders[exc.stage_key].markdown(_stage_line(stage, run_state["stage_status"][exc.stage_key]))
         st.error(f"Pipeline stopped at stage {stage.number} ({stage.name}): {exc}")
     else:
-        st.success("Pipeline completed through stage 4." + (" (dry run — nothing was written)" if dry_run else ""))
+        st.success(
+            f"Pipeline completed through stage {LAST_IMPLEMENTED_STAGE.number}."
+            + (" (dry run — nothing was written)" if dry_run else "")
+        )
 
 elif rerun_clicked_stage is not None:
     stage = STAGE_BY_KEY[rerun_clicked_stage]
@@ -256,11 +272,14 @@ elif rerun_clicked_stage is not None:
 # --- final-manifest preview, kept in sync with whatever's on disk for the current run ---
 
 if run_state is not None and not run_state["dry_run"]:
-    stage4_status = run_state["stage_status"]["stage4"]
-    if stage4_status["state"] == "done":
-        stage4_manifest = _stage_output_manifest_path(run_state["configs"]["stage4"])
-        if stage4_manifest.exists():
-            records = [json.loads(line) for line in stage4_manifest.read_text().splitlines() if line.strip()]
+    preview_stage = _last_done_stage(run_state)
+    if preview_stage is not None:
+        preview_manifest = _stage_output_manifest_path(run_state["configs"][preview_stage.key])
+        if preview_manifest.exists():
+            records = [json.loads(line) for line in preview_manifest.read_text().splitlines() if line.strip()]
             if records:
-                with st.expander(f"Preview: {len(records)} clip(s) in the final manifest"):
+                with st.expander(
+                    f"Preview: {len(records)} clip(s) in the stage {preview_stage.number} "
+                    f"({preview_stage.name}) manifest"
+                ):
                     st.dataframe(records[:50])

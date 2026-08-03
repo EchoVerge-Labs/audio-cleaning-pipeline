@@ -1,0 +1,40 @@
+"""inaSpeechSegmenter backend for stage5.
+
+Exposed behind the `SpeechMusicBackend` protocol so `speech_music.process()`
+can be unit-tested with an in-memory fake instead of loading the real
+(TensorFlow-based) model. `inaSpeechSegmenter` is only imported inside
+`InaSpeechMusicBackend.__init__` (not at module scope), so this module
+stays importable without the `inaseg` optional dependency group installed
+-- mirrors stage4's vad_backend.py lazy-import pattern.
+
+Unlike stage4's VadBackend (which takes a decoded numpy array),
+inaSpeechSegmenter decodes media itself, so this backend takes a file path.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Protocol, Tuple
+
+# Labels inaSpeechSegmenter can emit under vad_engine="smn" (speech/music/
+# noise/no-energy). With detect_gender=True, speech is split into "male"/
+# "female" instead of "speech" -- included here so speech-ratio scoring
+# stays correct regardless of that setting.
+SPEECH_LABELS = frozenset({"speech", "male", "female"})
+
+
+class SpeechMusicBackend(Protocol):
+    def segment(self, path: Path) -> List[Tuple[str, float, float]]: ...
+
+
+class InaSpeechMusicBackend:
+    """Real inaSpeechSegmenter-backed implementation of SpeechMusicBackend."""
+
+    def __init__(self, vad_engine: str = "smn", detect_gender: bool = False):
+        from inaSpeechSegmenter import Segmenter
+
+        self._segmenter = Segmenter(vad_engine=vad_engine, detect_gender=detect_gender)
+
+    def segment(self, path: Path) -> List[Tuple[str, float, float]]:
+        spans = self._segmenter(str(path))
+        return [(label, float(start), float(end)) for label, start, end in spans]

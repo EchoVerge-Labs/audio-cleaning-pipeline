@@ -31,6 +31,12 @@ gdrive = [
     "google-auth-oauthlib>=1.2",
 ]
 
+# Stage 5's inaSpeechSegmenter (speech/music/noise classification). Pulls in
+# TensorFlow, so it's kept separate from the `torch` extra. Imported lazily
+# inside segmenter_backend.py so stage5's own logic (speech_music.py) and
+# its tests stay importable without this extra installed.
+inaseg = ["inaSpeechSegmenter>=0.7"]
+
 # Streamlit frontend (app/streamlit_app.py). Needs gdrive too for the
 # Google Drive input path: `uv pip install -e ".[app,gdrive]"`.
 app = ["streamlit>=1.30"]
