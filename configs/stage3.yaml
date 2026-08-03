@@ -1,0 +1,24 @@
+# Stage 3: format + loudness
+# Reads the stage2 manifest, converts every passing file to a consistent
+# format/sample-rate via ffmpeg, then normalizes to target_lufs with
+# pyloudnorm so downstream VAD (stage 4) sees stable levels across sources.
+
+manifest_path: "data/manifests/stage2_manifest.jsonl"
+output_manifest_path: "data/manifests/stage3_manifest.jsonl"
+dropped_log_path: "data/logs/stage3_dropped.jsonl"
+output_dir: "data/processed/stage3"
+
+# EBU R128 integrated loudness target (LUFS). -23 is broadcast-standard;
+# speech corpora commonly target a few dB louder.
+target_lufs: -23.0
+
+target_sample_rate: 16000
+target_channels: 1
+output_format: "wav"
+
+# After LUFS normalization, if the true peak would exceed this (linear,
+# 1.0 = 0 dBFS) the whole signal is scaled down to avoid clipping. This
+# trades a small LUFS undershoot for guaranteed headroom.
+peak_ceiling: 0.98
+
+ffmpeg_binary: "ffmpeg"

@@ -1,0 +1,31 @@
+# Stage 1: video-level dedup
+# Lists audio files in a Google Drive folder, parses
+# {upload_date}_{title}_{channel} out of each filename, and downloads only
+# one copy per unique video (channel+title match) -- a cheap pass before
+# any per-file audio processing.
+
+drive_folder_url: "" # https://drive.google.com/drive/folders/<id>, or a bare folder id
+
+# OAuth installed-app credentials. credentials_path is the client secret
+# downloaded from Google Cloud Console (OAuth client ID, "Desktop app"
+# type); token_path is where the cached user token is written after the
+# first interactive browser consent, so later runs are non-interactive.
+# Neither file should be committed -- both live under secrets/, which is
+# gitignored.
+credentials_path: "secrets/drive_client_secret.json"
+token_path: "secrets/drive_token.json"
+scopes: ["https://www.googleapis.com/auth/drive.readonly"]
+
+# Walk subfolders of drive_folder_url too, not just its direct children.
+recursive: true
+
+audio_extensions: [".wav", ".mp3", ".m4a", ".opus"]
+
+# Filled into every manifest record's `license` field. Drive doesn't carry
+# licensing info, so this is a per-run assumption until a real source
+# (e.g. per-channel metadata) is wired in.
+default_license: null
+
+output_dir: "data/raw/stage1"
+manifest_path: "data/manifests/stage1_manifest.jsonl"
+dropped_log_path: "data/logs/stage1_dropped.jsonl"

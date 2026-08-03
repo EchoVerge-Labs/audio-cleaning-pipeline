@@ -7,13 +7,26 @@ dependencies = [
     "soundfile>=0.13",
     "numpy>=1.26",
     "pyyaml>=6.0",
+    "pyloudnorm>=0.2",
 ]
+
+# Stage 3 also shells out to the `ffmpeg` binary (format conversion + resample);
+# it must be on PATH but is not a pip dependency.
 
 [project.optional-dependencies]
 # Fallback decoder for formats libsndfile can't open (e.g. m4a/AAC).
 # Stages 4 (Silero VAD) and 7 (pyannote) already depend on torch, so this
 # is effectively required in the full pipeline environment.
 torch = ["torchaudio"]
+
+# Stage 1's Google Drive listing/download. Imported lazily inside
+# drive_client.py so the module (and its tests, via a fake DriveClient)
+# stay importable without this extra installed.
+gdrive = [
+    "google-api-python-client>=2.100",
+    "google-auth-httplib2>=0.2",
+    "google-auth-oauthlib>=1.2",
+]
 
 [dependency-groups]
 dev = [

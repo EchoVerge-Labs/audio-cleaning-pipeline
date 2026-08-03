@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .venv/
 .DS_Store
+
+# OAuth client secret + cached user token for stage1's Google Drive access.
+secrets/
