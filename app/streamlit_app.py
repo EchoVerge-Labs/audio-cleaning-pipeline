@@ -2,13 +2,13 @@
 
 Run with: streamlit run app/streamlit_app.py
 
-Takes either a Google Drive folder link (stage1 dedup -> stage2 -> stage3)
-or a zip of audio files (stage1 is skipped -- its dedup keys off scraped
-Drive filenames, which a zip upload has no reason to follow -- straight
-into stage2 -> stage3). Each pipeline stage is shown live as pending,
-running, completed, skipped, or failed; stages 4-9 are visible but marked
-not-yet-implemented, and stage 10 is the human spot-check step, which
-this app doesn't automate.
+Takes either a Google Drive folder link (stage1 dedup -> stage2 -> stage3
+-> stage4) or a zip of audio files (stage1 is skipped -- its dedup keys
+off scraped Drive filenames, which a zip upload has no reason to follow --
+straight into stage2 -> stage3 -> stage4). Each pipeline stage is shown
+live as pending, running, completed, skipped, or failed; stages 5-9 are
+visible but marked not-yet-implemented, and stage 10 is the human
+spot-check step, which this app doesn't automate.
 """
 
 from __future__ import annotations
@@ -118,13 +118,13 @@ if run_clicked:
         placeholders[exc.stage_key].markdown(f"❌ **Stage {stage.number} — {stage.name}**: failed — {exc}")
         st.error(f"Pipeline stopped at stage {stage.number} ({stage.name}): {exc}")
     else:
-        st.success("Pipeline completed through stage 3." + (" (dry run — nothing was written)" if dry_run else ""))
+        st.success("Pipeline completed through stage 4." + (" (dry run — nothing was written)" if dry_run else ""))
         st.json(results)
 
         if not dry_run:
-            stage3_manifest = run_dir / "manifests" / "stage3_manifest.jsonl"
-            if stage3_manifest.exists():
-                records = [json.loads(line) for line in stage3_manifest.read_text().splitlines() if line.strip()]
+            stage4_manifest = run_dir / "manifests" / "stage4_manifest.jsonl"
+            if stage4_manifest.exists():
+                records = [json.loads(line) for line in stage4_manifest.read_text().splitlines() if line.strip()]
                 if records:
                     with st.expander(f"Preview: {len(records)} clip(s) in the final manifest"):
                         st.dataframe(records[:50])

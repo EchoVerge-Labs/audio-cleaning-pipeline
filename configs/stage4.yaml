@@ -1,0 +1,33 @@
+# Stage 4: VAD + segmentation
+# Reads the stage3 manifest, runs Silero VAD to find speech spans, then
+# greedily packs spans (absorbing short pauses between them) into
+# multi-sentence clips targeting [target_min_s, target_max_s]. A clip is
+# closed on a hard pause, on reaching target_max_s (cut at the best pause
+# in the trailing search_window_s), or at end of a contiguous VAD region --
+# never mid-word.
+
+manifest_path: "data/manifests/stage3_manifest.jsonl"
+output_manifest_path: "data/manifests/stage4_manifest.jsonl"
+dropped_log_path: "data/logs/stage4_dropped.jsonl"
+output_dir: "data/processed/stage4"
+
+# Segmentation targets. Tune target_max_s/search_window_s together after
+# stage 10 spot-checks -- keep search_window_s roughly a quarter of
+# target_max_s. hard_pause_ms is the more corpus-sensitive knob: lower it
+# for fast-turn-taking conversation sources, raise it for monologue/lecture
+# sources.
+target_min_s: 10.0
+target_max_s: 20.0
+hard_pause_ms: 2000       # forces a cut even under target_max_s
+soft_pause_ms: 300        # minimum silence to count as a valid cut candidate
+search_window_s: 5.0      # how far back from target_max_s to look for the best pause
+min_clip_s: 1.0           # clips under this are merged forward or dropped
+pad_ms: 125                # padding added on both sides of each cut point
+max_edge_silence_ms: 500  # cap on leading/trailing silence per clip
+
+# Silero VAD tuning, passed through to get_speech_timestamps.
+# min_silence_duration_ms is driven by soft_pause_ms (see above) so gaps
+# below that threshold never get merged away before segmentation sees them.
+vad_threshold: 0.5
+min_speech_duration_ms: 250
+speech_pad_ms: 30

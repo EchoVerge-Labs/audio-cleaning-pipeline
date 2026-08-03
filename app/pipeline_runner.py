@@ -20,10 +20,13 @@ from src.stage2_sanity.sanity_check import load_config as load_stage2_config
 from src.stage2_sanity.sanity_check import process as run_stage2
 from src.stage3_format_loudness.format_loudness import load_config as load_stage3_config
 from src.stage3_format_loudness.format_loudness import process as run_stage3
+from src.stage4_vad_segment.vad_segment import load_config as load_stage4_config
+from src.stage4_vad_segment.vad_segment import process as run_stage4
 
 STAGE1_CONFIG_PATH = Path("configs/stage1.yaml")
 STAGE2_CONFIG_PATH = Path("configs/stage2.yaml")
 STAGE3_CONFIG_PATH = Path("configs/stage3.yaml")
+STAGE4_CONFIG_PATH = Path("configs/stage4.yaml")
 
 
 @dataclass
@@ -35,14 +38,14 @@ class StageInfo:
     implemented: bool = True
 
 
-# All 10 stages from CLAUDE.md, in pipeline order. Only 1-3 have a runner
-# wired up below; 4-9 are shown in the UI as not-yet-implemented, and 10
+# All 10 stages from CLAUDE.md, in pipeline order. Only 1-4 have a runner
+# wired up below; 5-9 are shown in the UI as not-yet-implemented, and 10
 # (manual spot-check) is a human review step that isn't automated at all.
 STAGES: list[StageInfo] = [
     StageInfo(1, "stage1", "Video-level dedup", "Collapse reuploads via id/title/channel before any audio processing."),
     StageInfo(2, "stage2", "Sanity + corruption check", "Drop corrupt or dead-silent files."),
     StageInfo(3, "stage3", "Format + loudness", "Normalize to a consistent LUFS target ahead of VAD."),
-    StageInfo(4, "stage4", "VAD + segmentation", "Bound clips to 1-20s using Silero VAD.", implemented=False),
+    StageInfo(4, "stage4", "VAD + segmentation", "Pack Silero VAD spans into 10-20s multi-sentence clips, cutting at pauses, never mid-word."),
     StageInfo(
         5, "stage5", "Speech vs music/noise", "Drop music/noise-only segments via inaSpeechSegmenter.", implemented=False
     ),
@@ -132,7 +135,17 @@ def build_stage_configs(run_dir: Path, drive_folder_url: str = "") -> Dict[str, 
         }
     )
 
-    return {"stage1": stage1_config, "stage2": stage2_config, "stage3": stage3_config}
+    stage4_config = load_stage4_config(STAGE4_CONFIG_PATH)
+    stage4_config.update(
+        {
+            "manifest_path": str(run_dir / "manifests" / "stage3_manifest.jsonl"),
+            "output_manifest_path": str(run_dir / "manifests" / "stage4_manifest.jsonl"),
+            "dropped_log_path": str(run_dir / "logs" / "stage4_dropped.jsonl"),
+            "output_dir": str(run_dir / "processed" / "stage4"),
+        }
+    )
+
+    return {"stage1": stage1_config, "stage2": stage2_config, "stage3": stage3_config, "stage4": stage4_config}
 
 
 def run_pipeline(
@@ -145,10 +158,10 @@ def run_pipeline(
     on_stage_done: Optional[Callable[[str, Dict[str, int]], None]] = None,
     on_stage_skipped: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Dict[str, int]]:
-    """Run stage1 (if input_kind == "drive") -> stage2 -> stage3 against a
-    run-scoped set of configs, calling the on_stage_* hooks so a UI can
-    reflect per-stage progress. Stops at the first failing stage, raising
-    PipelineError with the failing stage's key.
+    """Run stage1 (if input_kind == "drive") -> stage2 -> stage3 -> stage4
+    against a run-scoped set of configs, calling the on_stage_* hooks so a
+    UI can reflect per-stage progress. Stops at the first failing stage,
+    raising PipelineError with the failing stage's key.
     """
     if input_kind not in ("drive", "zip"):
         raise ValueError(f"unknown input_kind: {input_kind!r}")
@@ -196,5 +209,15 @@ def run_pipeline(
     results["stage3"] = summary
     if on_stage_done:
         on_stage_done("stage3", summary)
+
+    if on_stage_start:
+        on_stage_start("stage4")
+    try:
+        summary = run_stage4(Path(configs["stage3"]["output_manifest_path"]), configs["stage4"], dry_run=dry_run)
+    except Exception as exc:
+        raise PipelineError("stage4", str(exc)) from exc
+    results["stage4"] = summary
+    if on_stage_done:
+        on_stage_done("stage4", summary)
 
     return results

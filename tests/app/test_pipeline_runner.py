@@ -58,14 +58,16 @@ class TestBuildStageConfigs:
                         continue  # shared secrets, intentionally not run-scoped
                     assert str(run_dir) in stage_config[key], f"{key} not run-scoped: {stage_config[key]}"
 
-    def test_stage2_and_stage3_manifest_paths_chain(self, tmp_path):
+    def test_stage_manifest_paths_chain(self, tmp_path):
         configs = build_stage_configs(tmp_path / "run")
         assert configs["stage3"]["manifest_path"] == configs["stage2"]["manifest_path"]
+        assert configs["stage4"]["manifest_path"] == configs["stage3"]["output_manifest_path"]
 
     def test_thresholds_from_yaml_are_preserved(self, tmp_path):
         configs = build_stage_configs(tmp_path / "run")
         assert configs["stage2"]["silence_rms_threshold"] == 0.001
         assert configs["stage3"]["target_lufs"] == -23.0
+        assert configs["stage4"]["target_max_s"] == 20.0
 
 
 class TestRunPipeline:
@@ -84,9 +86,14 @@ class TestRunPipeline:
             calls.append(("stage3", dry_run))
             return {"passed": 2, "dropped": 0, "total": 2}
 
+        def fake_stage4(manifest_path, config, dry_run=False):
+            calls.append(("stage4", str(manifest_path), dry_run))
+            return {"passed": 5, "dropped": 0, "total": 5, "total_files": 2}
+
         monkeypatch.setattr(pipeline_runner, "run_stage1", fake_stage1)
         monkeypatch.setattr(pipeline_runner, "run_stage2", fake_stage2)
         monkeypatch.setattr(pipeline_runner, "run_stage3", fake_stage3)
+        monkeypatch.setattr(pipeline_runner, "run_stage4", fake_stage4)
 
         started, done, skipped = [], [], []
         results = run_pipeline(
@@ -98,13 +105,16 @@ class TestRunPipeline:
             on_stage_skipped=lambda key, reason: skipped.append((key, reason)),
         )
 
-        assert started == ["stage1", "stage2", "stage3"]
+        assert started == ["stage1", "stage2", "stage3", "stage4"]
         assert skipped == []
-        assert [key for key, _ in done] == ["stage1", "stage2", "stage3"]
+        assert [key for key, _ in done] == ["stage1", "stage2", "stage3", "stage4"]
         assert results["stage1"]["passed"] == 2
+        assert results["stage4"]["passed"] == 5
         assert calls[0] == ("stage1", False)
         # stage2's audio_dir should be stage1's configured output_dir
         assert str(tmp_path / "run" / "raw" / "stage1") == calls[1][1]
+        # stage4's manifest_path should be stage3's configured output manifest
+        assert str(tmp_path / "run" / "manifests" / "stage3_manifest.jsonl") == calls[3][1]
 
     def test_zip_flow_skips_stage1_and_uses_extracted_dir(self, tmp_path, monkeypatch):
         zip_path = _make_zip(tmp_path, {"clip.wav": b"fake-bytes"})
@@ -118,8 +128,12 @@ class TestRunPipeline:
         def fake_stage3(manifest_path, config, dry_run=False):
             return {"passed": 1, "dropped": 0, "total": 1}
 
+        def fake_stage4(manifest_path, config, dry_run=False):
+            return {"passed": 1, "dropped": 0, "total": 1, "total_files": 1}
+
         monkeypatch.setattr(pipeline_runner, "run_stage2", fake_stage2)
         monkeypatch.setattr(pipeline_runner, "run_stage3", fake_stage3)
+        monkeypatch.setattr(pipeline_runner, "run_stage4", fake_stage4)
 
         run_dir = tmp_path / "run"
         skipped = []
@@ -148,6 +162,24 @@ class TestRunPipeline:
                 drive_folder_url="https://drive.google.com/drive/folders/xyz",
             )
         assert exc_info.value.stage_key == "stage1"
+
+    def test_stage4_failure_raises_pipeline_error_with_stage_key(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(pipeline_runner, "run_stage1", lambda config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage2", lambda audio_dir, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage3", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+
+        def failing_stage4(manifest_path, config, dry_run=False):
+            raise RuntimeError("torch not installed")
+
+        monkeypatch.setattr(pipeline_runner, "run_stage4", failing_stage4)
+
+        with pytest.raises(PipelineError) as exc_info:
+            run_pipeline(
+                run_dir=tmp_path / "run",
+                input_kind="drive",
+                drive_folder_url="https://drive.google.com/drive/folders/xyz",
+            )
+        assert exc_info.value.stage_key == "stage4"
 
     def test_missing_zip_path_for_zip_input_raises(self, tmp_path):
         with pytest.raises(ValueError):
