@@ -1,0 +1,35 @@
+# Stage 6: language tagging
+#
+# Reads the stage5 manifest and runs a VoxLingua107 (SpeechBrain) language
+# classifier over each clip. This is a TAGGING step, not a filter -- clips
+# whose matrix (dominant) language is Sinhala or Tamil are always kept and
+# annotated with matrix_language/code_mix/embedded_languages, no matter how
+# much other-language speech is mixed in. That's normal code-switching and
+# must stay in the corpus, correctly labeled -- never drop for code-mixing.
+#
+# Only clips that are genuinely off-target (pure English, another language
+# entirely, a wrong-language video) or too low-confidence to trust are
+# dropped.
+
+manifest_path: "data/manifests/stage5_manifest.jsonl"
+output_manifest_path: "data/manifests/stage6_manifest.jsonl"
+dropped_log_path: "data/logs/stage6_dropped.jsonl"
+
+# Matrix languages this corpus targets -- VoxLingua107 language codes.
+target_languages: ["si", "ta"]
+
+# Minimum top-1 probability for the classifier's guess to be trusted at
+# all; below this the clip is dropped as undetermined rather than mistagged.
+min_confidence: 0.5
+
+# A secondary language counts as "embedded" (and sets code_mix=true) if its
+# probability is at least this fraction of the matrix language's probability.
+embedded_language_ratio: 0.25
+
+# How many top language predictions the backend returns per clip.
+top_k: 5
+
+# VoxLingua107 SpeechBrain model source + local cache dir, passed through
+# to EncoderClassifier.from_hparams().
+model_source: "speechbrain/lang-id-voxlingua107-ecapa"
+model_savedir: "pretrained_models/lang-id-voxlingua107-ecapa"

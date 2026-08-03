@@ -37,6 +37,13 @@ gdrive = [
 # its tests stay importable without this extra installed.
 inaseg = ["inaSpeechSegmenter>=0.7"]
 
+# Stage 6's VoxLingua107 language-id classifier (SpeechBrain, ECAPA-TDNN).
+# Needs the `torch` extra too: `uv pip install -e ".[langid,torch]"`.
+# Imported lazily inside langid_backend.py so stage6's own logic
+# (language_id.py) and its tests stay importable without this extra
+# installed.
+langid = ["speechbrain>=1.0"]
+
 # Streamlit frontend (app/streamlit_app.py). Needs gdrive too for the
 # Google Drive input path: `uv pip install -e ".[app,gdrive]"`.
 app = ["streamlit>=1.30"]

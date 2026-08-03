@@ -1,5 +1,5 @@
 # Pinned, reproducible install for the full project: core pipeline
-# (stages 1-5), stage1's Google Drive access, the Streamlit frontend
+# (stages 1-6), stage1's Google Drive access, the Streamlit frontend
 # (app/streamlit_app.py), and dev/test tooling. Install with:
 #   pip install -r requirements.txt
 #
@@ -7,10 +7,11 @@
 # out to it. `apt install ffmpeg` / `brew install ffmpeg`.
 #
 # torchaudio + silero-vad (stage2's fallback decoder for formats libsndfile
-# can't open, e.g. m4a; stage4's VAD model; also needed by future stage7)
-# and inaSpeechSegmenter (stage5's speech/music/noise classifier, pulls in
-# TensorFlow) are installed below but deliberately left version-unpinned --
-# both torch and TensorFlow ship separate CPU vs CUDA-version wheels, so a
+# can't open, e.g. m4a; stage4's VAD model; also needed by future stage7),
+# inaSpeechSegmenter (stage5's speech/music/noise classifier, pulls in
+# TensorFlow), and speechbrain (stage6's VoxLingua107 language-id classifier,
+# built on torch) are installed below but deliberately left version-unpinned
+# -- torch and TensorFlow both ship separate CPU vs CUDA-version wheels, so a
 # single version+hash pin here would be wrong for anyone not on the exact
 # hardware/CUDA setup this file was generated on.
 #
@@ -106,3 +107,6 @@ silero-vad
 
 # --- stage5 speech/music/noise classifier (unpinned, see note above) ---
 inaSpeechSegmenter
+
+# --- stage6 VoxLingua107 language-id classifier (unpinned, see note above) ---
+speechbrain

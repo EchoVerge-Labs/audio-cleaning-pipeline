@@ -4,5 +4,9 @@ __pycache__/
 .venv/
 .DS_Store
 
+# Stage6's SpeechBrain VoxLingua107 model cache (downloaded to
+# configs/stage6.yaml's model_savedir on first run).
+pretrained_models/
+
 # OAuth client secret + cached user token for stage1's Google Drive access.
 secrets/
