@@ -100,6 +100,16 @@ def extract_uploaded_zip(zip_path: Path, run_dir: Path) -> Path:
     return dest_dir
 
 
+UPLOAD_ZIP_FILENAME = "upload.zip"
+
+
+def uploaded_zip_path(run_dir: Path) -> Path:
+    """Canonical location a zip upload is saved to under a run dir, so a
+    standalone stage2 rerun can find it again without the caller having to
+    thread the original zip_path through."""
+    return Path(run_dir) / UPLOAD_ZIP_FILENAME
+
+
 def build_stage_configs(run_dir: Path, drive_folder_url: str = "") -> Dict[str, Dict[str, Any]]:
     """Load each implemented stage's YAML config (respecting any tuned
     thresholds) and redirect its manifest/log/output paths under `run_dir`
@@ -148,6 +158,81 @@ def build_stage_configs(run_dir: Path, drive_folder_url: str = "") -> Dict[str, 
     return {"stage1": stage1_config, "stage2": stage2_config, "stage3": stage3_config, "stage4": stage4_config}
 
 
+def run_single_stage(
+    stage_key: str,
+    run_dir: Path,
+    configs: Dict[str, Dict[str, Any]],
+    input_kind: str,
+    dry_run: bool = False,
+    zip_path: Optional[Path] = None,
+) -> Dict[str, int]:
+    """Run exactly one stage against a `configs` dict already produced by
+    `build_stage_configs(run_dir, ...)`, reusing whatever upstream
+    manifest/audio that stage's input is already sitting on disk (from an
+    earlier full or partial run) instead of re-running earlier stages.
+
+    This is what backs the frontend's per-stage "rerun" buttons: tuning
+    e.g. stage4's config shouldn't require redoing a Drive download or
+    stages 1-3 every time. For stage2 under `input_kind == "zip"`, the
+    audio is re-extracted from `zip_path` (defaulting to
+    `uploaded_zip_path(run_dir)`, where the frontend saves the upload) if
+    `run_dir/raw/uploaded` isn't already there.
+
+    Raises PipelineError(stage_key, ...) on failure, same as run_pipeline.
+    """
+    run_dir = Path(run_dir)
+    try:
+        if stage_key == "stage1":
+            if input_kind != "drive":
+                raise ValueError("stage1 only runs for Drive-folder input")
+            summary = run_stage1(configs["stage1"], dry_run=dry_run)
+        elif stage_key == "stage2":
+            if input_kind == "drive":
+                audio_dir = Path(configs["stage1"]["output_dir"])
+            else:
+                audio_dir = run_dir / "raw" / "uploaded"
+                if not audio_dir.exists():
+                    source_zip = Path(zip_path) if zip_path is not None else uploaded_zip_path(run_dir)
+                    if not source_zip.exists():
+                        raise ValueError(f"no uploaded zip found at {source_zip} to extract for stage2")
+                    audio_dir = extract_uploaded_zip(source_zip, run_dir)
+            summary = run_stage2(audio_dir, configs["stage2"], dry_run=dry_run)
+        elif stage_key == "stage3":
+            summary = run_stage3(Path(configs["stage2"]["manifest_path"]), configs["stage3"], dry_run=dry_run)
+        elif stage_key == "stage4":
+            summary = run_stage4(Path(configs["stage3"]["output_manifest_path"]), configs["stage4"], dry_run=dry_run)
+        else:
+            raise ValueError(f"stage {stage_key!r} has no runner implemented")
+    except Exception as exc:
+        raise PipelineError(stage_key, str(exc)) from exc
+    return summary
+
+
+def stage_rerun_ready(
+    stage_key: str,
+    run_dir: Path,
+    configs: Dict[str, Dict[str, Any]],
+    input_kind: str,
+) -> bool:
+    """Whether `stage_key` can be rerun standalone right now -- i.e.
+    whether its required upstream input already exists on disk, so
+    `run_single_stage` won't need (and can't get) an earlier stage's
+    output. Used to enable/disable each stage's "rerun" button in the UI."""
+    run_dir = Path(run_dir)
+    if stage_key == "stage1":
+        return input_kind == "drive"
+    if stage_key == "stage2":
+        if input_kind == "drive":
+            audio_dir = Path(configs["stage1"]["output_dir"])
+            return audio_dir.is_dir() and any(audio_dir.iterdir())
+        return (run_dir / "raw" / "uploaded").is_dir() or uploaded_zip_path(run_dir).exists()
+    if stage_key == "stage3":
+        return Path(configs["stage2"]["manifest_path"]).exists()
+    if stage_key == "stage4":
+        return Path(configs["stage3"]["output_manifest_path"]).exists()
+    return False
+
+
 def run_pipeline(
     run_dir: Path,
     input_kind: str,
@@ -173,49 +258,33 @@ def run_pipeline(
     if input_kind == "drive":
         if on_stage_start:
             on_stage_start("stage1")
-        try:
-            summary = run_stage1(configs["stage1"], dry_run=dry_run)
-        except Exception as exc:
-            raise PipelineError("stage1", str(exc)) from exc
+        summary = run_single_stage("stage1", run_dir, configs, input_kind, dry_run=dry_run)
         results["stage1"] = summary
         if on_stage_done:
             on_stage_done("stage1", summary)
-        stage2_audio_dir: Optional[Path] = Path(configs["stage1"]["output_dir"])
     else:
         if on_stage_skipped:
             on_stage_skipped("stage1", "skipped: zip upload doesn't go through Drive-filename dedup")
         if zip_path is None:
             raise ValueError("zip_path is required when input_kind == 'zip'")
-        stage2_audio_dir = None  # extracted inside the stage2 try block below, so a bad zip fails as stage2
 
     if on_stage_start:
         on_stage_start("stage2")
-    try:
-        if stage2_audio_dir is None:
-            stage2_audio_dir = extract_uploaded_zip(Path(zip_path), run_dir)
-        summary = run_stage2(stage2_audio_dir, configs["stage2"], dry_run=dry_run)
-    except Exception as exc:
-        raise PipelineError("stage2", str(exc)) from exc
+    summary = run_single_stage("stage2", run_dir, configs, input_kind, dry_run=dry_run, zip_path=zip_path)
     results["stage2"] = summary
     if on_stage_done:
         on_stage_done("stage2", summary)
 
     if on_stage_start:
         on_stage_start("stage3")
-    try:
-        summary = run_stage3(Path(configs["stage2"]["manifest_path"]), configs["stage3"], dry_run=dry_run)
-    except Exception as exc:
-        raise PipelineError("stage3", str(exc)) from exc
+    summary = run_single_stage("stage3", run_dir, configs, input_kind, dry_run=dry_run)
     results["stage3"] = summary
     if on_stage_done:
         on_stage_done("stage3", summary)
 
     if on_stage_start:
         on_stage_start("stage4")
-    try:
-        summary = run_stage4(Path(configs["stage3"]["output_manifest_path"]), configs["stage4"], dry_run=dry_run)
-    except Exception as exc:
-        raise PipelineError("stage4", str(exc)) from exc
+    summary = run_single_stage("stage4", run_dir, configs, input_kind, dry_run=dry_run)
     results["stage4"] = summary
     if on_stage_done:
         on_stage_done("stage4", summary)

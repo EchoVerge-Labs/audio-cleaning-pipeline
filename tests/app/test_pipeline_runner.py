@@ -15,6 +15,9 @@ from app.pipeline_runner import (
     build_stage_configs,
     extract_uploaded_zip,
     run_pipeline,
+    run_single_stage,
+    stage_rerun_ready,
+    uploaded_zip_path,
 )
 
 
@@ -184,3 +187,104 @@ class TestRunPipeline:
     def test_missing_zip_path_for_zip_input_raises(self, tmp_path):
         with pytest.raises(ValueError):
             run_pipeline(run_dir=tmp_path / "run", input_kind="zip", zip_path=None)
+
+
+class TestRunSingleStage:
+    def test_reruns_stage4_alone_using_existing_stage3_output(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir, drive_folder_url="https://drive.google.com/drive/folders/xyz")
+        Path(configs["stage3"]["output_manifest_path"]).parent.mkdir(parents=True, exist_ok=True)
+        Path(configs["stage3"]["output_manifest_path"]).write_text('{"local_path": "a.wav"}\n')
+
+        seen = {}
+
+        def fake_stage4(manifest_path, config, dry_run=False):
+            seen["manifest_path"] = Path(manifest_path)
+            return {"passed": 1, "dropped": 0, "total": 1, "total_files": 1}
+
+        monkeypatch.setattr(pipeline_runner, "run_stage4", fake_stage4)
+
+        summary = run_single_stage("stage4", run_dir, configs, input_kind="drive")
+
+        assert summary["passed"] == 1
+        assert seen["manifest_path"] == Path(configs["stage3"]["output_manifest_path"])
+
+    def test_stage2_rerun_extracts_from_saved_zip_when_not_already_extracted(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "run"
+        run_dir.mkdir(parents=True)
+        zip_path = _make_zip(run_dir, {"clip.wav": b"fake-bytes"}, name="upload.zip")
+        assert zip_path == uploaded_zip_path(run_dir)
+
+        configs = build_stage_configs(run_dir)
+        seen = {}
+
+        def fake_stage2(audio_dir, config, dry_run=False):
+            seen["audio_dir"] = Path(audio_dir)
+            return {"passed": 1, "dropped": 0, "total": 1}
+
+        monkeypatch.setattr(pipeline_runner, "run_stage2", fake_stage2)
+
+        summary = run_single_stage("stage2", run_dir, configs, input_kind="zip")
+
+        assert summary["passed"] == 1
+        assert seen["audio_dir"] == run_dir / "raw" / "uploaded"
+        assert (seen["audio_dir"] / "clip.wav").read_bytes() == b"fake-bytes"
+
+    def test_unimplemented_stage_raises_pipeline_error(self, tmp_path):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir, drive_folder_url="https://drive.google.com/drive/folders/xyz")
+
+        with pytest.raises(PipelineError) as exc_info:
+            run_single_stage("stage5", run_dir, configs, input_kind="drive")
+        assert exc_info.value.stage_key == "stage5"
+
+    def test_stage_exception_is_wrapped_in_pipeline_error(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir, drive_folder_url="https://drive.google.com/drive/folders/xyz")
+        monkeypatch.setattr(pipeline_runner, "run_stage1", lambda config, dry_run=False: (_ for _ in ()).throw(RuntimeError("boom")))
+
+        with pytest.raises(PipelineError) as exc_info:
+            run_single_stage("stage1", run_dir, configs, input_kind="drive")
+        assert exc_info.value.stage_key == "stage1"
+
+
+class TestStageRerunReady:
+    def test_stage1_ready_only_for_drive_input(self, tmp_path):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir)
+        assert stage_rerun_ready("stage1", run_dir, configs, "drive") is True
+        assert stage_rerun_ready("stage1", run_dir, configs, "zip") is False
+
+    def test_stage2_ready_for_drive_only_once_stage1_output_dir_has_files(self, tmp_path):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir)
+        assert stage_rerun_ready("stage2", run_dir, configs, "drive") is False
+
+        stage1_out = Path(configs["stage1"]["output_dir"])
+        stage1_out.mkdir(parents=True)
+        assert stage_rerun_ready("stage2", run_dir, configs, "drive") is False  # empty dir
+
+        (stage1_out / "clip.wav").write_bytes(b"x")
+        assert stage_rerun_ready("stage2", run_dir, configs, "drive") is True
+
+    def test_stage2_ready_for_zip_once_upload_or_extracted_dir_exists(self, tmp_path):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir)
+        assert stage_rerun_ready("stage2", run_dir, configs, "zip") is False
+
+        uploaded_zip_path(run_dir).parent.mkdir(parents=True, exist_ok=True)
+        uploaded_zip_path(run_dir).write_bytes(b"pk\x03\x04")
+        assert stage_rerun_ready("stage2", run_dir, configs, "zip") is True
+
+    def test_stage3_and_stage4_ready_once_their_input_manifest_exists(self, tmp_path):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir)
+        assert stage_rerun_ready("stage3", run_dir, configs, "drive") is False
+        assert stage_rerun_ready("stage4", run_dir, configs, "drive") is False
+
+        Path(configs["stage2"]["manifest_path"]).parent.mkdir(parents=True, exist_ok=True)
+        Path(configs["stage2"]["manifest_path"]).write_text("{}\n")
+        assert stage_rerun_ready("stage3", run_dir, configs, "drive") is True
+
+        Path(configs["stage3"]["output_manifest_path"]).write_text("{}\n")
+        assert stage_rerun_ready("stage4", run_dir, configs, "drive") is True

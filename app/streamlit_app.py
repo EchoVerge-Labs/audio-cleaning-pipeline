@@ -9,13 +9,21 @@ straight into stage2 -> stage3 -> stage4). Each pipeline stage is shown
 live as pending, running, completed, skipped, or failed; stages 5-9 are
 visible but marked not-yet-implemented, and stage 10 is the human
 spot-check step, which this app doesn't automate.
+
+Each implemented stage also gets a "Rerun" button so a later stage (e.g.
+stage4's segmentation config) can be re-tuned and re-run on its own,
+against whatever the previous stage already wrote to disk, without
+re-running Drive downloads or earlier stages every time. "Refresh"
+re-syncs the displayed status of every stage with what's actually on disk
+for the current run (e.g. if a stage was rerun, or run from the CLI
+directly against the same run_dir).
 """
 
 from __future__ import annotations
 
 import json
-import uuid
 import sys
+import uuid
 from pathlib import Path
 
 # Add the project root to sys.path
@@ -23,12 +31,85 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import streamlit as st
 
-from app.pipeline_runner import STAGE_BY_KEY, STAGES, PipelineError, run_pipeline
+from app.pipeline_runner import (
+    STAGE_BY_KEY,
+    STAGES,
+    PipelineError,
+    build_stage_configs,
+    run_pipeline,
+    run_single_stage,
+    stage_rerun_ready,
+)
 
 st.set_page_config(page_title="Audio Cleaning Pipeline", page_icon="🎧", layout="centered")
 
 st.title("🎧 Sinhala/Tamil Audio Cleaning Pipeline")
 st.caption("Clean scraped YouTube audio into a versioned corpus for self-supervised speech pretraining.")
+
+if "run_state" not in st.session_state:
+    st.session_state.run_state = None
+
+
+def _pending_stage_status() -> dict:
+    return {s.key: {"state": "pending", "summary": None, "message": None} for s in STAGES}
+
+
+def _count_jsonl(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(1 for line in path.read_text().splitlines() if line.strip())
+
+
+def _stage_output_manifest_path(config: dict) -> Path:
+    # stage1/stage2 write their output to "manifest_path" (they have no
+    # upstream manifest); stage3/stage4 read "manifest_path" as input and
+    # write "output_manifest_path".
+    key = "output_manifest_path" if "output_manifest_path" in config else "manifest_path"
+    return Path(config[key])
+
+
+def _sync_stage_status_from_disk(run_state: dict) -> None:
+    """Overwrite each implemented stage's displayed status with whatever
+    its output manifest/dropped-log on disk say right now."""
+    for stage in STAGES:
+        config = run_state["configs"].get(stage.key)
+        if not stage.implemented or not config:
+            continue
+        manifest_path = _stage_output_manifest_path(config)
+        if not manifest_path.exists():
+            continue
+        passed = _count_jsonl(manifest_path)
+        dropped = _count_jsonl(Path(config["dropped_log_path"]))
+        run_state["stage_status"][stage.key] = {
+            "state": "done",
+            "summary": {"passed": passed, "dropped": dropped, "total": passed + dropped},
+            "message": None,
+        }
+
+
+def _stage_line(stage, status: dict) -> str:
+    if not stage.implemented and stage.number != 10:
+        return f"🚧 **Stage {stage.number} — {stage.name}** (not yet implemented)  \n{stage.description}"
+    if stage.number == 10:
+        return f"🧑‍💻 **Stage {stage.number} — {stage.name}** (manual, outside this app)  \n{stage.description}"
+
+    state = status["state"]
+    if state == "running":
+        return f"🔄 **Stage {stage.number} — {stage.name}**: running…"
+    if state == "done":
+        s = status["summary"] or {}
+        return (
+            f"✅ **Stage {stage.number} — {stage.name}**: done — "
+            f"{s.get('passed', '?')} passed, {s.get('dropped', '?')} dropped, {s.get('total', '?')} total"
+        )
+    if state == "skipped":
+        return f"⏭️ **Stage {stage.number} — {stage.name}**: {status.get('message') or 'skipped'}"
+    if state == "failed":
+        return f"❌ **Stage {stage.number} — {stage.name}**: failed — {status.get('message')}"
+    return f"⏳ **Stage {stage.number} — {stage.name}**  \n{stage.description}"
+
+
+# --- input area ---
 
 input_kind_label = st.radio("Input source", ["Google Drive folder", "Zip file upload"], horizontal=True)
 input_kind = "drive" if input_kind_label == "Google Drive folder" else "zip"
@@ -54,57 +135,84 @@ else:
         "scraped Drive filenames -- processing starts at stage 2."
     )
 
+can_run = bool(drive_folder_url) if input_kind == "drive" else uploaded_zip is not None
+
+# --- run / refresh, right after the URL/upload area ---
+
+run_col, refresh_col = st.columns(2)
+run_clicked = run_col.button("▶️ Run pipeline", type="primary", disabled=not can_run, use_container_width=True)
+refresh_clicked = refresh_col.button(
+    "🔄 Refresh", disabled=st.session_state.run_state is None, use_container_width=True
+)
+
 dry_run = st.checkbox(
     "Dry run", value=False, help="Preview what each stage would do without moving, downloading, or writing files."
 )
-
-can_run = bool(drive_folder_url) if input_kind == "drive" else uploaded_zip is not None
-
-st.divider()
-st.subheader("Pipeline progress")
-
-placeholders = {}
-for stage in STAGES:
-    placeholders[stage.key] = st.empty()
-    if stage.implemented:
-        placeholders[stage.key].markdown(f"⏳ **Stage {stage.number} — {stage.name}**  \n{stage.description}")
-    elif stage.number == 10:
-        placeholders[stage.key].markdown(f"🧑‍💻 **Stage {stage.number} — {stage.name}** (manual, outside this app)  \n{stage.description}")
-    else:
-        placeholders[stage.key].markdown(f"🚧 **Stage {stage.number} — {stage.name}** (not yet implemented)  \n{stage.description}")
-
-run_clicked = st.button("Run pipeline", type="primary", disabled=not can_run)
 
 if run_clicked:
     run_id = uuid.uuid4().hex[:8]
     run_dir = Path("data/runs") / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-    st.info(f"Run ID: `{run_id}` — outputs under `{run_dir}`")
 
     zip_path = None
     if uploaded_zip is not None:
         zip_path = run_dir / "upload.zip"
         zip_path.write_bytes(uploaded_zip.getvalue())
 
+    st.session_state.run_state = {
+        "run_id": run_id,
+        "run_dir": run_dir,
+        "input_kind": input_kind,
+        "drive_folder_url": drive_folder_url,
+        "zip_path": zip_path,
+        "dry_run": dry_run,
+        "configs": build_stage_configs(run_dir, drive_folder_url),
+        "stage_status": _pending_stage_status(),
+    }
+    st.info(f"Run ID: `{run_id}` — outputs under `{run_dir}`")
+elif refresh_clicked and st.session_state.run_state is not None:
+    _sync_stage_status_from_disk(st.session_state.run_state)
+
+run_state = st.session_state.run_state
+
+st.divider()
+st.subheader("Pipeline progress")
+
+placeholders = {}
+rerun_clicked_stage = None
+
+for stage in STAGES:
+    status = run_state["stage_status"][stage.key] if run_state else {"state": "pending", "summary": None, "message": None}
+    col_text, col_button = st.columns([5, 1])
+    placeholders[stage.key] = col_text.empty()
+    placeholders[stage.key].markdown(_stage_line(stage, status))
+
+    if stage.implemented:
+        ready = run_state is not None and stage_rerun_ready(
+            stage.key, run_state["run_dir"], run_state["configs"], run_state["input_kind"]
+        )
+        if col_button.button("🔁 Rerun", key=f"rerun_{stage.key}", disabled=not ready, use_container_width=True):
+            rerun_clicked_stage = stage.key
+
+if run_clicked:
+    zip_path = run_state["zip_path"]
+
     def mark_running(key: str) -> None:
-        stage = STAGE_BY_KEY[key]
-        placeholders[key].markdown(f"🔄 **Stage {stage.number} — {stage.name}**: running…")
+        run_state["stage_status"][key] = {"state": "running", "summary": None, "message": None}
+        placeholders[key].markdown(_stage_line(STAGE_BY_KEY[key], run_state["stage_status"][key]))
 
     def mark_done(key: str, summary: dict) -> None:
-        stage = STAGE_BY_KEY[key]
-        placeholders[key].markdown(
-            f"✅ **Stage {stage.number} — {stage.name}**: done — "
-            f"{summary['passed']} passed, {summary['dropped']} dropped, {summary['total']} total"
-        )
+        run_state["stage_status"][key] = {"state": "done", "summary": summary, "message": None}
+        placeholders[key].markdown(_stage_line(STAGE_BY_KEY[key], run_state["stage_status"][key]))
 
     def mark_skipped(key: str, reason: str) -> None:
-        stage = STAGE_BY_KEY[key]
-        placeholders[key].markdown(f"⏭️ **Stage {stage.number} — {stage.name}**: {reason}")
+        run_state["stage_status"][key] = {"state": "skipped", "summary": None, "message": reason}
+        placeholders[key].markdown(_stage_line(STAGE_BY_KEY[key], run_state["stage_status"][key]))
 
     try:
         with st.spinner("Running pipeline…"):
-            results = run_pipeline(
-                run_dir=run_dir,
+            run_pipeline(
+                run_dir=run_state["run_dir"],
                 input_kind=input_kind,
                 drive_folder_url=drive_folder_url,
                 zip_path=zip_path,
@@ -115,16 +223,44 @@ if run_clicked:
             )
     except PipelineError as exc:
         stage = STAGE_BY_KEY[exc.stage_key]
-        placeholders[exc.stage_key].markdown(f"❌ **Stage {stage.number} — {stage.name}**: failed — {exc}")
+        run_state["stage_status"][exc.stage_key] = {"state": "failed", "summary": None, "message": str(exc)}
+        placeholders[exc.stage_key].markdown(_stage_line(stage, run_state["stage_status"][exc.stage_key]))
         st.error(f"Pipeline stopped at stage {stage.number} ({stage.name}): {exc}")
     else:
         st.success("Pipeline completed through stage 4." + (" (dry run — nothing was written)" if dry_run else ""))
-        st.json(results)
 
-        if not dry_run:
-            stage4_manifest = run_dir / "manifests" / "stage4_manifest.jsonl"
-            if stage4_manifest.exists():
-                records = [json.loads(line) for line in stage4_manifest.read_text().splitlines() if line.strip()]
-                if records:
-                    with st.expander(f"Preview: {len(records)} clip(s) in the final manifest"):
-                        st.dataframe(records[:50])
+elif rerun_clicked_stage is not None:
+    stage = STAGE_BY_KEY[rerun_clicked_stage]
+    run_state["stage_status"][rerun_clicked_stage] = {"state": "running", "summary": None, "message": None}
+    placeholders[rerun_clicked_stage].markdown(_stage_line(stage, run_state["stage_status"][rerun_clicked_stage]))
+
+    try:
+        with st.spinner(f"Rerunning stage {stage.number} — {stage.name}…"):
+            summary = run_single_stage(
+                rerun_clicked_stage,
+                run_state["run_dir"],
+                run_state["configs"],
+                run_state["input_kind"],
+                dry_run=run_state["dry_run"],
+                zip_path=run_state["zip_path"],
+            )
+    except PipelineError as exc:
+        run_state["stage_status"][rerun_clicked_stage] = {"state": "failed", "summary": None, "message": str(exc)}
+        placeholders[rerun_clicked_stage].markdown(_stage_line(stage, run_state["stage_status"][rerun_clicked_stage]))
+        st.error(f"Stage {stage.number} ({stage.name}) failed: {exc}")
+    else:
+        run_state["stage_status"][rerun_clicked_stage] = {"state": "done", "summary": summary, "message": None}
+        placeholders[rerun_clicked_stage].markdown(_stage_line(stage, run_state["stage_status"][rerun_clicked_stage]))
+        st.toast(f"Stage {stage.number} ({stage.name}) rerun complete.", icon="✅")
+
+# --- final-manifest preview, kept in sync with whatever's on disk for the current run ---
+
+if run_state is not None and not run_state["dry_run"]:
+    stage4_status = run_state["stage_status"]["stage4"]
+    if stage4_status["state"] == "done":
+        stage4_manifest = _stage_output_manifest_path(run_state["configs"]["stage4"])
+        if stage4_manifest.exists():
+            records = [json.loads(line) for line in stage4_manifest.read_text().splitlines() if line.strip()]
+            if records:
+                with st.expander(f"Preview: {len(records)} clip(s) in the final manifest"):
+                    st.dataframe(records[:50])
