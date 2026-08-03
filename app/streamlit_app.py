@@ -3,12 +3,12 @@
 Run with: streamlit run app/streamlit_app.py
 
 Takes either a Google Drive folder link (stage1 dedup -> stage2 -> stage3
--> stage4 -> stage5) or a zip of audio files (stage1 is skipped -- its
-dedup keys off scraped Drive filenames, which a zip upload has no reason
-to follow -- straight into stage2 -> stage3 -> stage4 -> stage5). Each
-pipeline stage is shown live as pending, running, completed, skipped, or
-failed; stages 6-9 are visible but marked not-yet-implemented, and stage
-10 is the human spot-check step, which this app doesn't automate.
+-> stage4 -> stage5 -> stage6) or a zip of audio files (stage1 is skipped
+-- its dedup keys off scraped Drive filenames, which a zip upload has no
+reason to follow -- straight into stage2 -> stage3 -> stage4 -> stage5 ->
+stage6). Each pipeline stage is shown live as pending, running, completed,
+skipped, or failed; stages 7-9 are visible but marked not-yet-implemented,
+and stage 10 is the human spot-check step, which this app doesn't automate.
 
 Each implemented stage also gets a "Rerun" button so a later stage (e.g.
 stage4's segmentation config) can be re-tuned and re-run on its own,
@@ -181,12 +181,18 @@ if run_clicked:
         "dry_run": dry_run,
         "configs": build_stage_configs(run_dir, drive_folder_url),
         "stage_status": _pending_stage_status(),
+        "last_message": None,
     }
     st.info(f"Run ID: `{run_id}` — outputs under `{run_dir}`")
 elif refresh_clicked and st.session_state.run_state is not None:
     _sync_stage_status_from_disk(st.session_state.run_state)
 
 run_state = st.session_state.run_state
+
+if run_state is not None and run_state.get("last_message") is not None:
+    kind, text = run_state["last_message"]
+    getattr(st, kind)(text)
+    run_state["last_message"] = None
 
 st.divider()
 st.subheader("Pipeline progress")
@@ -237,13 +243,20 @@ if run_clicked:
     except PipelineError as exc:
         stage = STAGE_BY_KEY[exc.stage_key]
         run_state["stage_status"][exc.stage_key] = {"state": "failed", "summary": None, "message": str(exc)}
-        placeholders[exc.stage_key].markdown(_stage_line(stage, run_state["stage_status"][exc.stage_key]))
-        st.error(f"Pipeline stopped at stage {stage.number} ({stage.name}): {exc}")
+        run_state["last_message"] = ("error", f"Pipeline stopped at stage {stage.number} ({stage.name}): {exc}")
     else:
-        st.success(
+        run_state["last_message"] = (
+            "success",
             f"Pipeline completed through stage {LAST_IMPLEMENTED_STAGE.number}."
-            + (" (dry run — nothing was written)" if dry_run else "")
+            + (" (dry run — nothing was written)" if dry_run else ""),
         )
+
+    # Rerun immediately: the per-stage loop above computed each "Rerun"
+    # button's enabled state (stage_rerun_ready) before this pipeline run
+    # wrote anything to disk, so those buttons are still showing pre-run
+    # state. A fresh script pass re-evaluates them against what's now
+    # actually on disk.
+    st.rerun()
 
 elif rerun_clicked_stage is not None:
     stage = STAGE_BY_KEY[rerun_clicked_stage]
@@ -262,12 +275,16 @@ elif rerun_clicked_stage is not None:
             )
     except PipelineError as exc:
         run_state["stage_status"][rerun_clicked_stage] = {"state": "failed", "summary": None, "message": str(exc)}
-        placeholders[rerun_clicked_stage].markdown(_stage_line(stage, run_state["stage_status"][rerun_clicked_stage]))
-        st.error(f"Stage {stage.number} ({stage.name}) failed: {exc}")
+        run_state["last_message"] = ("error", f"Stage {stage.number} ({stage.name}) failed: {exc}")
     else:
         run_state["stage_status"][rerun_clicked_stage] = {"state": "done", "summary": summary, "message": None}
-        placeholders[rerun_clicked_stage].markdown(_stage_line(stage, run_state["stage_status"][rerun_clicked_stage]))
-        st.toast(f"Stage {stage.number} ({stage.name}) rerun complete.", icon="✅")
+        run_state["last_message"] = ("success", f"Stage {stage.number} ({stage.name}) rerun complete.")
+
+    # Same reasoning as the full-pipeline-run branch above: force a fresh
+    # pass so every stage's "Rerun" button re-evaluates against the disk
+    # state this rerun just produced (e.g. a stage further down the list
+    # becomes rerun-able the moment this one's output lands).
+    st.rerun()
 
 # --- final-manifest preview, kept in sync with whatever's on disk for the current run ---
 

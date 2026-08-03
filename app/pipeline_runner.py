@@ -24,12 +24,15 @@ from src.stage4_vad_segment.vad_segment import load_config as load_stage4_config
 from src.stage4_vad_segment.vad_segment import process as run_stage4
 from src.stage5_speech_music.speech_music import load_config as load_stage5_config
 from src.stage5_speech_music.speech_music import process as run_stage5
+from src.stage6_language_id.language_id import load_config as load_stage6_config
+from src.stage6_language_id.language_id import process as run_stage6
 
 STAGE1_CONFIG_PATH = Path("configs/stage1.yaml")
 STAGE2_CONFIG_PATH = Path("configs/stage2.yaml")
 STAGE3_CONFIG_PATH = Path("configs/stage3.yaml")
 STAGE4_CONFIG_PATH = Path("configs/stage4.yaml")
 STAGE5_CONFIG_PATH = Path("configs/stage5.yaml")
+STAGE6_CONFIG_PATH = Path("configs/stage6.yaml")
 
 
 @dataclass
@@ -41,8 +44,8 @@ class StageInfo:
     implemented: bool = True
 
 
-# All 10 stages from CLAUDE.md, in pipeline order. Only 1-5 have a runner
-# wired up below; 6-9 are shown in the UI as not-yet-implemented, and 10
+# All 10 stages from CLAUDE.md, in pipeline order. Only 1-6 have a runner
+# wired up below; 7-9 are shown in the UI as not-yet-implemented, and 10
 # (manual spot-check) is a human review step that isn't automated at all.
 STAGES: list[StageInfo] = [
     StageInfo(1, "stage1", "Video-level dedup", "Collapse reuploads via id/title/channel before any audio processing."),
@@ -56,8 +59,8 @@ STAGES: list[StageInfo] = [
         6,
         "stage6",
         "Language tagging",
-        "Tag matrix_language/code_mix with VoxLingua107 (never drops for code-mixing).",
-        implemented=False,
+        "Tag matrix_language/code_mix/embedded_languages with VoxLingua107; drops only genuinely "
+        "off-target language, never for code-mixing.",
     ),
     StageInfo(
         7, "stage7", "Speaker diarization", "Flag overlapping speech with pyannote-audio (tag, don't drop).", implemented=False
@@ -167,12 +170,22 @@ def build_stage_configs(run_dir: Path, drive_folder_url: str = "") -> Dict[str, 
         }
     )
 
+    stage6_config = load_stage6_config(STAGE6_CONFIG_PATH)
+    stage6_config.update(
+        {
+            "manifest_path": str(run_dir / "manifests" / "stage5_manifest.jsonl"),
+            "output_manifest_path": str(run_dir / "manifests" / "stage6_manifest.jsonl"),
+            "dropped_log_path": str(run_dir / "logs" / "stage6_dropped.jsonl"),
+        }
+    )
+
     return {
         "stage1": stage1_config,
         "stage2": stage2_config,
         "stage3": stage3_config,
         "stage4": stage4_config,
         "stage5": stage5_config,
+        "stage6": stage6_config,
     }
 
 
@@ -221,6 +234,8 @@ def run_single_stage(
             summary = run_stage4(Path(configs["stage3"]["output_manifest_path"]), configs["stage4"], dry_run=dry_run)
         elif stage_key == "stage5":
             summary = run_stage5(Path(configs["stage4"]["output_manifest_path"]), configs["stage5"], dry_run=dry_run)
+        elif stage_key == "stage6":
+            summary = run_stage6(Path(configs["stage5"]["output_manifest_path"]), configs["stage6"], dry_run=dry_run)
         else:
             raise ValueError(f"stage {stage_key!r} has no runner implemented")
     except Exception as exc:
@@ -252,6 +267,8 @@ def stage_rerun_ready(
         return Path(configs["stage3"]["output_manifest_path"]).exists()
     if stage_key == "stage5":
         return Path(configs["stage4"]["output_manifest_path"]).exists()
+    if stage_key == "stage6":
+        return Path(configs["stage5"]["output_manifest_path"]).exists()
     return False
 
 
@@ -266,9 +283,9 @@ def run_pipeline(
     on_stage_skipped: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Dict[str, int]]:
     """Run stage1 (if input_kind == "drive") -> stage2 -> stage3 -> stage4 ->
-    stage5 against a run-scoped set of configs, calling the on_stage_* hooks
-    so a UI can reflect per-stage progress. Stops at the first failing
-    stage, raising PipelineError with the failing stage's key.
+    stage5 -> stage6 against a run-scoped set of configs, calling the
+    on_stage_* hooks so a UI can reflect per-stage progress. Stops at the
+    first failing stage, raising PipelineError with the failing stage's key.
     """
     if input_kind not in ("drive", "zip"):
         raise ValueError(f"unknown input_kind: {input_kind!r}")
@@ -317,5 +334,12 @@ def run_pipeline(
     results["stage5"] = summary
     if on_stage_done:
         on_stage_done("stage5", summary)
+
+    if on_stage_start:
+        on_stage_start("stage6")
+    summary = run_single_stage("stage6", run_dir, configs, input_kind, dry_run=dry_run)
+    results["stage6"] = summary
+    if on_stage_done:
+        on_stage_done("stage6", summary)
 
     return results
