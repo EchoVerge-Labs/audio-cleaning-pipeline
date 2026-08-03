@@ -1,0 +1,154 @@
+"""Tests for app.pipeline_runner: zip-slip safety, run-scoped config
+building, and stage-sequencing/hook behavior with the real stageN
+`process()` functions monkeypatched out (no real Drive/audio I/O)."""
+
+from __future__ import annotations
+
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from app import pipeline_runner
+from app.pipeline_runner import (
+    PipelineError,
+    build_stage_configs,
+    extract_uploaded_zip,
+    run_pipeline,
+)
+
+
+def _make_zip(tmp_path: Path, members: dict[str, bytes], name: str = "upload.zip") -> Path:
+    zip_path = tmp_path / name
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for member_name, content in members.items():
+            zf.writestr(member_name, content)
+    return zip_path
+
+
+class TestSafeExtractZip:
+    def test_extracts_normal_files(self, tmp_path):
+        zip_path = _make_zip(tmp_path, {"a.wav": b"data-a", "sub/b.wav": b"data-b"})
+        dest = extract_uploaded_zip(zip_path, tmp_path / "run")
+
+        assert (dest / "a.wav").read_bytes() == b"data-a"
+        assert (dest / "sub" / "b.wav").read_bytes() == b"data-b"
+
+    def test_rejects_parent_traversal(self, tmp_path):
+        zip_path = _make_zip(tmp_path, {"../evil.txt": b"pwned"})
+        with pytest.raises(ValueError):
+            extract_uploaded_zip(zip_path, tmp_path / "run")
+
+    def test_rejects_absolute_path_member(self, tmp_path):
+        zip_path = _make_zip(tmp_path, {"/etc/evil.txt": b"pwned"})
+        with pytest.raises(ValueError):
+            extract_uploaded_zip(zip_path, tmp_path / "run")
+
+
+class TestBuildStageConfigs:
+    def test_paths_are_run_scoped(self, tmp_path):
+        run_dir = tmp_path / "run-abc"
+        configs = build_stage_configs(run_dir, drive_folder_url="https://drive.google.com/drive/folders/xyz")
+
+        assert configs["stage1"]["drive_folder_url"] == "https://drive.google.com/drive/folders/xyz"
+        for stage_config in configs.values():
+            for key in stage_config:
+                if key.endswith("_path") or key.endswith("_dir"):
+                    if "credentials" in key or "token" in key:
+                        continue  # shared secrets, intentionally not run-scoped
+                    assert str(run_dir) in stage_config[key], f"{key} not run-scoped: {stage_config[key]}"
+
+    def test_stage2_and_stage3_manifest_paths_chain(self, tmp_path):
+        configs = build_stage_configs(tmp_path / "run")
+        assert configs["stage3"]["manifest_path"] == configs["stage2"]["manifest_path"]
+
+    def test_thresholds_from_yaml_are_preserved(self, tmp_path):
+        configs = build_stage_configs(tmp_path / "run")
+        assert configs["stage2"]["silence_rms_threshold"] == 0.001
+        assert configs["stage3"]["target_lufs"] == -23.0
+
+
+class TestRunPipeline:
+    def test_drive_flow_calls_hooks_in_order(self, tmp_path, monkeypatch):
+        calls = []
+
+        def fake_stage1(config, dry_run=False):
+            calls.append(("stage1", dry_run))
+            return {"passed": 2, "dropped": 1, "total": 3}
+
+        def fake_stage2(audio_dir, config, dry_run=False):
+            calls.append(("stage2", str(audio_dir), dry_run))
+            return {"passed": 2, "dropped": 0, "total": 2}
+
+        def fake_stage3(manifest_path, config, dry_run=False):
+            calls.append(("stage3", dry_run))
+            return {"passed": 2, "dropped": 0, "total": 2}
+
+        monkeypatch.setattr(pipeline_runner, "run_stage1", fake_stage1)
+        monkeypatch.setattr(pipeline_runner, "run_stage2", fake_stage2)
+        monkeypatch.setattr(pipeline_runner, "run_stage3", fake_stage3)
+
+        started, done, skipped = [], [], []
+        results = run_pipeline(
+            run_dir=tmp_path / "run",
+            input_kind="drive",
+            drive_folder_url="https://drive.google.com/drive/folders/xyz",
+            on_stage_start=lambda key: started.append(key),
+            on_stage_done=lambda key, summary: done.append((key, summary)),
+            on_stage_skipped=lambda key, reason: skipped.append((key, reason)),
+        )
+
+        assert started == ["stage1", "stage2", "stage3"]
+        assert skipped == []
+        assert [key for key, _ in done] == ["stage1", "stage2", "stage3"]
+        assert results["stage1"]["passed"] == 2
+        assert calls[0] == ("stage1", False)
+        # stage2's audio_dir should be stage1's configured output_dir
+        assert str(tmp_path / "run" / "raw" / "stage1") == calls[1][1]
+
+    def test_zip_flow_skips_stage1_and_uses_extracted_dir(self, tmp_path, monkeypatch):
+        zip_path = _make_zip(tmp_path, {"clip.wav": b"fake-bytes"})
+
+        seen_audio_dir = {}
+
+        def fake_stage2(audio_dir, config, dry_run=False):
+            seen_audio_dir["path"] = Path(audio_dir)
+            return {"passed": 1, "dropped": 0, "total": 1}
+
+        def fake_stage3(manifest_path, config, dry_run=False):
+            return {"passed": 1, "dropped": 0, "total": 1}
+
+        monkeypatch.setattr(pipeline_runner, "run_stage2", fake_stage2)
+        monkeypatch.setattr(pipeline_runner, "run_stage3", fake_stage3)
+
+        run_dir = tmp_path / "run"
+        skipped = []
+        results = run_pipeline(
+            run_dir=run_dir,
+            input_kind="zip",
+            zip_path=zip_path,
+            on_stage_skipped=lambda key, reason: skipped.append(key),
+        )
+
+        assert skipped == ["stage1"]
+        assert "stage1" not in results
+        assert seen_audio_dir["path"] == run_dir / "raw" / "uploaded"
+        assert (seen_audio_dir["path"] / "clip.wav").read_bytes() == b"fake-bytes"
+
+    def test_stage_failure_raises_pipeline_error_with_stage_key(self, tmp_path, monkeypatch):
+        def failing_stage1(config, dry_run=False):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(pipeline_runner, "run_stage1", failing_stage1)
+
+        with pytest.raises(PipelineError) as exc_info:
+            run_pipeline(
+                run_dir=tmp_path / "run",
+                input_kind="drive",
+                drive_folder_url="https://drive.google.com/drive/folders/xyz",
+            )
+        assert exc_info.value.stage_key == "stage1"
+
+    def test_missing_zip_path_for_zip_input_raises(self, tmp_path):
+        with pytest.raises(ValueError):
+            run_pipeline(run_dir=tmp_path / "run", input_kind="zip", zip_path=None)

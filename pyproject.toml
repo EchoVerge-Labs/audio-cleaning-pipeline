@@ -28,6 +28,10 @@ gdrive = [
     "google-auth-oauthlib>=1.2",
 ]
 
+# Streamlit frontend (app/streamlit_app.py). Needs gdrive too for the
+# Google Drive input path: `uv pip install -e ".[app,gdrive]"`.
+app = ["streamlit>=1.30"]
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",
