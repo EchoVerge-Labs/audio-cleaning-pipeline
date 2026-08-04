@@ -1,5 +1,5 @@
 # Pinned, reproducible install for the full project: core pipeline
-# (stages 1-6), stage1's Google Drive access, the Streamlit frontend
+# (stages 1-7), stage1's Google Drive access, the Streamlit frontend
 # (app/streamlit_app.py), and dev/test tooling. Install with:
 #   pip install -r requirements.txt
 #
@@ -7,13 +7,16 @@
 # out to it. `apt install ffmpeg` / `brew install ffmpeg`.
 #
 # torchaudio + silero-vad (stage2's fallback decoder for formats libsndfile
-# can't open, e.g. m4a; stage4's VAD model; also needed by future stage7),
-# inaSpeechSegmenter (stage5's speech/music/noise classifier, pulls in
-# TensorFlow), and speechbrain (stage6's VoxLingua107 language-id classifier,
-# built on torch) are installed below but deliberately left version-unpinned
-# -- torch and TensorFlow both ship separate CPU vs CUDA-version wheels, so a
-# single version+hash pin here would be wrong for anyone not on the exact
-# hardware/CUDA setup this file was generated on.
+# can't open, e.g. m4a; stage4's VAD model), inaSpeechSegmenter (stage5's
+# speech/music/noise classifier, pulls in TensorFlow), speechbrain (stage6's
+# VoxLingua107 language-id classifier, built on torch), and pyannote-audio
+# (stage7's speaker-diarization pipeline, also built on torch) are installed
+# below but deliberately left version-unpinned -- torch and TensorFlow both
+# ship separate CPU vs CUDA-version wheels, so a single version+hash pin
+# here would be wrong for anyone not on the exact hardware/CUDA setup this
+# file was generated on. pyannote-audio's pretrained pipelines are also
+# gated on the Hugging Face Hub -- accept the model's license and set
+# HF_TOKEN in the environment before running stage7 for real.
 #
 # The --extra-index-url below points torch/torchaudio at PyTorch's CPU-only
 # wheels (what's actually installed in this project's .venv) instead of
@@ -101,7 +104,7 @@ uvicorn==0.52.1
 watchdog==6.0.0
 websockets==16.1.1
 
-# --- stage2 fallback decoder / stage4 VAD / future stage7 (unpinned, see note above) ---
+# --- stage2 fallback decoder / stage4 VAD (unpinned, see note above) ---
 torchaudio
 silero-vad
 
@@ -110,3 +113,6 @@ inaSpeechSegmenter
 
 # --- stage6 VoxLingua107 language-id classifier (unpinned, see note above) ---
 speechbrain
+
+# --- stage7 pyannote-audio speaker diarization (unpinned, see note above) ---
+pyannote-audio

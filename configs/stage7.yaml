@@ -1,0 +1,32 @@
+# Stage 7: speaker diarization
+#
+# Reads the stage6 manifest and runs pyannote-audio's speaker-diarization
+# pipeline over each clip. This is a TAGGING step, not a filter -- clips are
+# always kept, annotated with overlap_flag (true if two or more different
+# speakers talk over one another anywhere in the clip). Overlap is metadata
+# for downstream training/eval decisions, not a reason to drop -- never
+# turn this into a hard filter.
+#
+# Only technical failures (missing file, a diarization crash) cause a drop.
+
+manifest_path: "data/manifests/stage6_manifest.jsonl"
+output_manifest_path: "data/manifests/stage7_manifest.jsonl"
+dropped_log_path: "data/logs/stage7_dropped.jsonl"
+
+# Minimum duration (seconds) two different speakers' spans must overlap
+# before the clip gets overlap_flag=true -- filters out diarization jitter
+# at speaker-turn boundaries rather than genuine overlapping speech.
+min_overlap_duration_s: 0.3
+
+# pyannote-audio pretrained diarization pipeline, passed through to
+# Pipeline.from_pretrained(). Gated on the Hugging Face Hub -- accept the
+# model's license at its model page (and at pyannote/segmentation-3.0's,
+# which this pipeline loads internally) before running this stage for real.
+model_source: "pyannote/speaker-diarization-3.1"
+
+# Hugging Face access token (read scope is enough), as {"token": "hf_..."}.
+# Neither this file nor its contents should be committed -- like stage1's
+# credentials_path/token_path, it lives under secrets/, which is
+# gitignored. Falls back to the HF_TOKEN environment variable if this file
+# doesn't exist.
+hf_token_path: "secrets/huggingface_secret.json"

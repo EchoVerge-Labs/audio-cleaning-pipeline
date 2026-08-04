@@ -3,12 +3,13 @@
 Run with: streamlit run app/streamlit_app.py
 
 Takes either a Google Drive folder link (stage1 dedup -> stage2 -> stage3
--> stage4 -> stage5 -> stage6) or a zip of audio files (stage1 is skipped
--- its dedup keys off scraped Drive filenames, which a zip upload has no
-reason to follow -- straight into stage2 -> stage3 -> stage4 -> stage5 ->
-stage6). Each pipeline stage is shown live as pending, running, completed,
-skipped, or failed; stages 7-9 are visible but marked not-yet-implemented,
-and stage 10 is the human spot-check step, which this app doesn't automate.
+-> stage4 -> stage5 -> stage6 -> stage7) or a zip of audio files (stage1
+is skipped -- its dedup keys off scraped Drive filenames, which a zip
+upload has no reason to follow -- straight into stage2 -> stage3 ->
+stage4 -> stage5 -> stage6 -> stage7). Each pipeline stage is shown live
+as pending, running, completed, skipped, or failed; stages 8-9 are
+visible but marked not-yet-implemented, and stage 10 is the human
+spot-check step, which this app doesn't automate.
 
 Each implemented stage also gets a "Rerun" button so a later stage (e.g.
 stage4's segmentation config) can be re-tuned and re-run on its own,

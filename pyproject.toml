@@ -15,11 +15,11 @@ dependencies = [
 
 [project.optional-dependencies]
 # Fallback decoder for formats libsndfile can't open (e.g. m4a/AAC), plus
-# stage4's Silero VAD model and (in future) stage7's pyannote -- both
-# depend on torch, so this is effectively required in the full pipeline
-# environment. Imported lazily inside vad_backend.py/drive_client.py-style
-# modules so stage4's own logic (segmentation.py) and its tests stay
-# importable without this extra installed.
+# stage4's Silero VAD model and stage7's pyannote -- both depend on torch,
+# so this is effectively required in the full pipeline environment.
+# Imported lazily inside vad_backend.py/drive_client.py-style modules so
+# stage4's own logic (segmentation.py) and its tests stay importable
+# without this extra installed.
 torch = ["torchaudio", "silero-vad>=5.1"]
 
 # Stage 1's Google Drive listing/download. Imported lazily inside
@@ -43,6 +43,14 @@ inaseg = ["inaSpeechSegmenter>=0.7"]
 # (language_id.py) and its tests stay importable without this extra
 # installed.
 langid = ["speechbrain>=1.0"]
+
+# Stage 7's pyannote-audio speaker-diarization pipeline. Needs the `torch`
+# extra too: `uv pip install -e ".[diarize,torch]"`. Its pretrained
+# pipelines are gated on the Hugging Face Hub -- accept the model's
+# license and set HF_TOKEN in the environment. Imported lazily inside
+# diarization_backend.py so stage7's own logic (speaker_diarization.py)
+# and its tests stay importable without this extra installed.
+diarize = ["pyannote-audio>=3.1"]
 
 # Streamlit frontend (app/streamlit_app.py). Needs gdrive too for the
 # Google Drive input path: `uv pip install -e ".[app,gdrive]"`.
