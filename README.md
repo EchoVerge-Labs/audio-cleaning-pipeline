@@ -29,7 +29,8 @@ be run independently — see [Running a stage directly](#running-a-stage-directl
 
 ### Prerequisites
 
-- Python 3.11+
+- Python 3.11 or 3.12 (pinned via `requires-python` so Poetry can resolve a
+  Dagster version compatible with the whole dependency set)
 - [Poetry](https://python-poetry.org/) for dependency management
 - `ffmpeg` on `PATH` (stage 3 shells out to it for format conversion/resampling)
 
@@ -63,6 +64,7 @@ poetry install --extras "torch"               # + stage4 Silero VAD (also needed
 poetry install --extras "inaseg"              # + stage5 inaSpeechSegmenter
 poetry install --extras "langid torch"        # + stage6 VoxLingua107/SpeechBrain
 poetry install --extras "diarize torch"       # + stage7 pyannote-audio
+poetry install --extras "dagster"             # + Dagster orchestration UI/CLI
 ```
 
 ### Credentials
@@ -103,10 +105,38 @@ dvc push   # push newly produced corpus/metadata
 
 ## Running the pipeline
 
+There are three ways to run stages 1–7, all calling the exact same
+`load_config()`/`process()` functions underneath — pick whichever fits
+what you're doing:
+
+### Dagster (orchestration, run history, per-asset observability)
+
+`src/orchestration/` wraps each of stages 1–7 as a Dagster
+[software-defined asset](https://docs.dagster.io/concepts/assets/software-defined-assets),
+chained in pipeline order (`stage1_video_dedup → ... →
+stage7_speaker_diarization`). It's a thin wrapper — every asset just loads
+that stage's `configs/stageN.yaml` and calls its existing `process()`;
+no stage logic, config schema, or "tag don't drop" behavior changes.
+
+```bash
+poetry run dagster dev
+```
+
+Opens the Dagster UI at `localhost:3000`, where you can materialize the
+whole `audio_cleaning_pipeline_job` or individual assets and inspect
+per-stage run logs/metadata (kept counts, dropped counts, etc.). To run
+headlessly instead:
+
+```bash
+poetry run dagster asset materialize -m src.orchestration.definitions --select "*"
+```
+
 ### Frontend
 
-The Streamlit app orchestrates stages 1–7 end to end (Google Drive folder
-or a zip upload as input), with per-stage rerun/refresh:
+The Streamlit app also orchestrates stages 1–7 end to end (Google Drive
+folder or a zip upload as input, with per-stage rerun/refresh), scoping
+each run's manifests/logs/output under `data/runs/<run_id>/` instead of
+the shared `configs/*.yaml` paths Dagster and the CLI use:
 
 ```bash
 poetry run streamlit run app/streamlit_app.py

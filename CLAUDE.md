@@ -57,6 +57,9 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
 - Python 3.11, dependency management via Poetry
 - Each stage lives in `src/stageN_<name>/`, runnable standalone 
   (`python -m src.stage4_vad_segment --config configs/stage4.yaml`)
+- `src/orchestration/` wraps stages 1-7 as Dagster software-defined assets
+  for run history/observability (`dagster dev`) -- purely additive, calls
+  each stage's existing `load_config()`/`process()` unchanged
 - Tests use small synthetic manifests, not real audio, unless testing 
   audio-processing logic directly
 

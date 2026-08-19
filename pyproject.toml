@@ -2,7 +2,7 @@
 name = "audio-cleaning-pipeline"
 version = "0.1.0"
 description = "Sinhala/Tamil audio cleaning pipeline for self-supervised speech pretraining"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.13"
 dependencies = [
     "soundfile>=0.13",
     "numpy>=1.26",
@@ -56,6 +56,14 @@ diarize = ["pyannote-audio>=3.1"]
 # Google Drive input path: `poetry install -E app -E gdrive`.
 app = ["streamlit>=1.30"]
 
+# Dagster orchestration layer (src/orchestration/). Wraps stages 1-7 as
+# software-defined assets purely for run history/scheduling/observability
+# in the `dagster dev` UI -- it calls each stage's existing
+# load_config()/process() unchanged, same as the CLI and Streamlit
+# entrypoints. `dagster-webserver` gives you the UI; leave it out if you
+# only need `dagster asset materialize` headlessly.
+dagster = ["dagster>=1.8,<2.0", "dagster-webserver>=1.8,<2.0"]
+
 [tool.poetry]
 packages = [{ include = "src" }]
 
@@ -84,3 +92,6 @@ build-backend = "poetry.core.masonry.api"
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.dagster]
+module_name = "src.orchestration.definitions"
