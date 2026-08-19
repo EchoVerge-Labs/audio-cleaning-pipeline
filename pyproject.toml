@@ -20,7 +20,7 @@ dependencies = [
 # Imported lazily inside vad_backend.py/drive_client.py-style modules so
 # stage4's own logic (segmentation.py) and its tests stay importable
 # without this extra installed.
-torch = ["torchaudio", "silero-vad>=5.1"]
+torch = ["torch", "torchaudio", "silero-vad>=5.1"]
 
 # Stage 1's Google Drive listing/download. Imported lazily inside
 # drive_client.py so the module (and its tests, via a fake DriveClient)
@@ -38,14 +38,14 @@ gdrive = [
 inaseg = ["inaSpeechSegmenter>=0.7"]
 
 # Stage 6's VoxLingua107 language-id classifier (SpeechBrain, ECAPA-TDNN).
-# Needs the `torch` extra too: `uv pip install -e ".[langid,torch]"`.
+# Needs the `torch` extra too: `poetry install -E langid -E torch`.
 # Imported lazily inside langid_backend.py so stage6's own logic
 # (language_id.py) and its tests stay importable without this extra
 # installed.
 langid = ["speechbrain>=1.0"]
 
 # Stage 7's pyannote-audio speaker-diarization pipeline. Needs the `torch`
-# extra too: `uv pip install -e ".[diarize,torch]"`. Its pretrained
+# extra too: `poetry install -E diarize -E torch`. Its pretrained
 # pipelines are gated on the Hugging Face Hub -- accept the model's
 # license and set HF_TOKEN in the environment. Imported lazily inside
 # diarization_backend.py so stage7's own logic (speaker_diarization.py)
@@ -53,21 +53,33 @@ langid = ["speechbrain>=1.0"]
 diarize = ["pyannote-audio>=3.1"]
 
 # Streamlit frontend (app/streamlit_app.py). Needs gdrive too for the
-# Google Drive input path: `uv pip install -e ".[app,gdrive]"`.
+# Google Drive input path: `poetry install -E app -E gdrive`.
 app = ["streamlit>=1.30"]
 
-[dependency-groups]
-dev = [
-    "pytest>=8.0",
-]
+[tool.poetry]
+packages = [{ include = "src" }]
+
+# CPU-only PyTorch wheels -- avoids pulling several GB of nvidia-cu12-*
+# packages on a machine with no GPU. Only torch/torchaudio are pinned to
+# this source; silero-vad, speechbrain, and pyannote-audio all resolve
+# their own torch requirement against whatever version gets locked here.
+# If you have a CUDA GPU and want to use it, delete this source block and
+# the two `source = "pytorch-cpu"` lines below, then re-run `poetry lock`.
+[[tool.poetry.source]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+priority = "explicit"
+
+[tool.poetry.dependencies]
+torch = { version = "*", optional = true, source = "pytorch-cpu" }
+torchaudio = { version = "*", optional = true, source = "pytorch-cpu" }
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8.0"
 
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["src*"]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

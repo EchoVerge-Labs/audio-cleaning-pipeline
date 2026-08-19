@@ -30,40 +30,39 @@ be run independently — see [Running a stage directly](#running-a-stage-directl
 ### Prerequisites
 
 - Python 3.11+
-- [uv](https://docs.astral.sh/uv/) for dependency management
+- [Poetry](https://python-poetry.org/) for dependency management
 - `ffmpeg` on `PATH` (stage 3 shells out to it for format conversion/resampling)
 
 ### Install
 
-Clone the repo, create a venv, and install the pinned full environment —
-core pipeline (stages 1–7), stage 1's Google Drive access, the Streamlit
-frontend, and dev/test tooling — from `requirements.txt`:
+Clone the repo and install the full environment — core pipeline (stages
+1–7), stage 1's Google Drive access, the Streamlit frontend, and
+dev/test tooling — via `poetry.lock`:
 
 ```bash
-uv venv
-uv pip install -r requirements.txt
+poetry install --all-extras
 ```
 
-(`pip install -r requirements.txt` works too if you're not using uv.)
-`requirements.txt` pins everything except torch/TensorFlow-based packages
-(torchaudio, silero-vad, inaSpeechSegmenter, speechbrain, pyannote-audio),
-which are left version-unpinned since they ship separate CPU/CUDA wheels —
-see the comments at the top of the file. It also points torch at the
-CPU-only wheel index by default; drop that line if you have a CUDA GPU and
-want to use it.
+Poetry creates and manages its own virtualenv for the project (run
+commands inside it with `poetry run <cmd>`, or `poetry shell` to drop
+into it). `poetry.lock` pins every resolved version, including
+torch/TensorFlow-based packages (torchaudio, silero-vad,
+inaSpeechSegmenter, speechbrain, pyannote-audio) — torch/torchaudio are
+pinned to PyTorch's CPU-only wheel index by default (see the
+`[[tool.poetry.source]]` block in `pyproject.toml`); drop that source
+block and re-run `poetry lock` if you have a CUDA GPU and want to use it.
 
 If you'd rather install only what a subset of stages need (e.g. you're
 only working on the cheap stages 1–3 and don't want torch/TensorFlow at
-all), `pyproject.toml` exposes the same dependencies as opt-in extras
-instead:
+all), install a subset of the extras instead:
 
 ```bash
-uv pip install -e .                          # core only (stages 1-3)
-uv pip install -e ".[gdrive,app]"             # + stage1 Drive input, Streamlit frontend
-uv pip install -e ".[torch]"                  # + stage4 Silero VAD (also needed by stage6/7)
-uv pip install -e ".[inaseg]"                 # + stage5 inaSpeechSegmenter
-uv pip install -e ".[langid,torch]"           # + stage6 VoxLingua107/SpeechBrain
-uv pip install -e ".[diarize,torch]"          # + stage7 pyannote-audio
+poetry install                                # core only (stages 1-3)
+poetry install --extras "gdrive app"          # + stage1 Drive input, Streamlit frontend
+poetry install --extras "torch"               # + stage4 Silero VAD (also needed by stage6/7)
+poetry install --extras "inaseg"              # + stage5 inaSpeechSegmenter
+poetry install --extras "langid torch"        # + stage6 VoxLingua107/SpeechBrain
+poetry install --extras "diarize torch"       # + stage7 pyannote-audio
 ```
 
 ### Credentials
@@ -110,7 +109,7 @@ The Streamlit app orchestrates stages 1–7 end to end (Google Drive folder
 or a zip upload as input), with per-stage rerun/refresh:
 
 ```bash
-streamlit run app/streamlit_app.py
+poetry run streamlit run app/streamlit_app.py
 ```
 
 ### Running a stage directly
@@ -118,7 +117,7 @@ streamlit run app/streamlit_app.py
 Every stage is runnable standalone against its own config and manifest:
 
 ```bash
-python -m src.stage4_vad_segment --config configs/stage4.yaml
+poetry run python -m src.stage4_vad_segment --config configs/stage4.yaml
 ```
 
 Each stage reads its input manifest, writes an output manifest, and logs
@@ -129,7 +128,7 @@ field. Config values (thresholds, paths, model checkpoints) live in
 ## Tests
 
 ```bash
-pytest
+poetry run pytest
 ```
 
 Tests use small synthetic manifests rather than real audio, except where a

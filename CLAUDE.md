@@ -54,7 +54,7 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
 - Track final corpus + metadata with DVC, remote is DagsHub.
 
 ## Stack
-- Python 3.11, dependency management via uv
+- Python 3.11, dependency management via Poetry
 - Each stage lives in `src/stageN_<name>/`, runnable standalone 
   (`python -m src.stage4_vad_segment --config configs/stage4.yaml`)
 - Tests use small synthetic manifests, not real audio, unless testing 
