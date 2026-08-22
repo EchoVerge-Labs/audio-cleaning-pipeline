@@ -7,6 +7,12 @@ Clean scraped YouTube audio (Sinhala + Tamil) into a versioned corpus for
 self-supervised speech pretraining. Output is bulk unlabeled audio only — no transcripts, no labels.
 
 ## Pipeline stages (strict order, each stage reads/writes a manifest)
+0. **sheet intake** (sheet-driven runs only) — read the tracking
+   spreadsheet, take every row whose `preprocess_check` is unset, and
+   download those raw files. Stamps each row's **language** and **genre**
+   onto the manifest; nothing else in the pipeline knows them, and
+   stage 10 needs them to pick an upload folder. Alternative front door
+   to stage 1, not an addition: a run uses one or the other.
 1. **video-level dedup** — id/title/channel hash, cheap pass BEFORE any 
    per-file audio processing. Purpose: avoid wasting compute on reuploads.
 2. **sanity + corruption check** — soundfile/torchaudio. Drop corrupt or 
@@ -36,7 +42,11 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
    store `quality_score`, let downstream training decide whether to 
    filter or use quality-weighted sampling.
 10. **manual spot-check** — ~20 random clips per source, human review, 
-    before promoting to the clean corpus.
+    before promoting to the clean corpus, then **publish**: upload each
+    video's clips to `Pre Processed Data/<Language>/<Genre>/<video>/` in
+    Drive, tick that row's `preprocess_check`, and write the folder link
+    into `preprocess_drive_link`. The code half (`src/stage10_publish/`)
+    automates the promotion, not the review — do the spot-check first.
 
 ## Non-negotiable conventions
 - Every stage is a pure function over a manifest (jsonl): never mutate 
@@ -51,15 +61,28 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
   duplication, wrong language entirely, non-speech content.
 - Config values (thresholds, paths, model checkpoints) live in 
   `configs/*.yaml` — never hardcode.
+- A clip's **language and genre come from the sheet row**, never from the 
+  audio. Stage 0 stamps them, stage 2's `upstream_manifest_path` rejoins 
+  them after its glob, stages 3-9 carry them forward, stage 10 reads them. 
+  If they're missing at stage 10, that's a drop with a reason — never 
+  guess a folder to publish into.
+- Sheet columns are addressed **by header name**, never by column letter: 
+  the sheet is hand-edited and columns get inserted and renamed. Same for 
+  Drive folders, matched leniently on name (`news` finds `News`).
+- Only tick `preprocess_check` **after** every clip for that video has 
+  uploaded. A half-published video must stay visibly pending.
 - Track final corpus + metadata with DVC, remote is DagsHub.
 
 ## Stack
 - Python 3.11, dependency management via Poetry
 - Each stage lives in `src/stageN_<name>/`, runnable standalone 
   (`python -m src.stage4_vad_segment --config configs/stage4.yaml`)
-- `src/orchestration/` wraps stages 1-7 as Dagster software-defined assets
-  for run history/observability (`dagster dev`) -- purely additive, calls
-  each stage's existing `load_config()`/`process()` unchanged
+- `src/integrations/` is shared Google plumbing (one OAuth loader, a 
+  header-addressed Sheets client, a read/write Drive client) — not a 
+  stage, used by stages 0 and 10
+- `src/orchestration/` wraps stages 0-10 as Dagster software-defined 
+  assets for run history/observability (`dagster dev`) -- purely additive, 
+  calls each stage's existing `load_config()`/`process()` unchanged
 - Tests use small synthetic manifests, not real audio, unless testing 
   audio-processing logic directly
 
@@ -69,5 +92,12 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
   iterated on stage-by-stage.
 - Don't silently change a tag-based stage (6, 7, 9) into a hard filter 
   — this was a deliberate design decision, ask before changing it.
+- Don't let stage 10 create language or genre folders by default. An 
+  unrecognized genre is a typo far more often than it's a new category, 
+  and a stray folder in the corpus tree is harder to notice than a drop 
+  in the log. `create_missing_genre_folders` exists for the deliberate case.
+- Don't have stage 2 read an upstream manifest *instead of* globbing — the 
+  glob is what lets a plain zip of audio be an entry point. The 
+  `upstream_manifest_path` join is additive and defaults off.
 - Don't build ASR transcript collection into this pipeline — that's a 
   separate repo with its own alignment/QA requirements.

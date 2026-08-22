@@ -1,0 +1,85 @@
+# Stage 10: publish + sheet writeback
+#
+# Reads the stage 9 manifest, groups the surviving clips back by the source
+# video they were cut from, uploads each group into
+# Pre Processed Data/<Language>/<Genre>/<video>/ in Drive, then ticks that
+# video's preprocess_check box and writes the folder link into
+# preprocess_drive_link on its sheet row.
+#
+# Language and genre are read off the clip records (stage 0 stamped them
+# from the sheet; stage 2's upstream_manifest_path rejoined them after the
+# glob) -- never re-derived from the audio. A group that arrives without
+# them is logged and skipped, not guessed at.
+#
+# CLAUDE.md lists stage 10 as the manual spot-check step. That review still
+# belongs here, before this runs: this stage is the *promotion* half of it,
+# not a replacement for a human looking at ~20 clips per source.
+
+manifest_path: "data/manifests/stage9_manifest.jsonl"
+output_manifest_path: "data/manifests/stage10_manifest.jsonl"
+dropped_log_path: "data/logs/stage10_dropped.jsonl"
+
+# Same spreadsheet, credentials, and scopes as stage 0.
+spreadsheet_id: "1laVwuZHN3V8FcPX_6s3bo9lRAy34wnU0vyxuw9MzukM"
+credentials_path: "secrets/drive_client_secret.json"
+token_path: "secrets/drive_token.json"
+scopes:
+  - "https://www.googleapis.com/auth/drive"
+  - "https://www.googleapis.com/auth/spreadsheets"
+
+# Only preprocess_check and preprocess_drive_link are written; the rest of
+# the mapping is inherited from stage 0's defaults and shown here for
+# reference. Matching ignores case, spacing, and punctuation.
+columns:
+  preprocess_check: "preprocess_check"
+  preprocess_drive_link: "preprocess_drive_link"
+
+# The Drive folder that holds "Pre Processed Data" -- the same root the
+# scraping pipeline uploads raw audio into.
+drive_root_folder_id: "1OkOVRG-qiz88zgFFadfLSwjVvs_8NfBM"
+preprocessed_root_folder_name: "Pre Processed Data"
+
+# The language and genre levels are looked up, not created: a typo'd genre
+# should surface as an `unknown_genre` drop, not quietly add a folder to
+# the corpus tree. Flip these on only when deliberately adding a language
+# or genre to the corpus. The per-video folder below is always created --
+# that one is this stage's own output.
+create_missing_language_folders: false
+create_missing_genre_folders: false
+
+# Name of the per-video folder the clips land in. Fields available:
+# {raw_stem} (the scraped filename's stem -- far easier to match back to a
+# sheet row by eye), {source_video_id}, {language}, {genre}.
+clip_folder_name_template: "{raw_stem}"
+
+# Ship the group's manifest slice into the same Drive folder as the audio,
+# so a published folder is self-describing: without it the clips lose
+# everything stages 5-9 measured (speech_ratio, matrix_language, code_mix,
+# overlap_flag, quality_score) the moment the local run dir is cleaned up.
+upload_metadata_sidecar: true
+metadata_filename: "clips.jsonl"
+sidecar_dir: "data/processed/stage10_sidecars"
+
+# Don't re-upload clip names already sitting in the target folder, so a
+# rerun after a partial failure resumes instead of duplicating. (The
+# sidecar is replaced in place rather than skipped, so it always describes
+# the folder's full contents.)
+skip_existing_uploads: true
+
+# Write back to the spreadsheet at all. Turn off (or pass
+# --no-sheet-update) to publish to Drive while leaving the sheet alone.
+update_sheet: true
+
+# What gets written into preprocess_check. `true` lands as a real boolean
+# in a checkbox cell; use a string here if that column is a dropdown.
+done_value: true
+
+# Try IPv4 addresses before IPv6 when connecting to Google. Harmless on a
+# healthy network; essential on one that advertises IPv6 but can't route it
+# to Google, where every call otherwise burns the full IPv6 timeout (~95s
+# measured) before falling back -- long past the API client's own timeout,
+# so the stage fails with a bare "[WinError 10060] connection attempt
+# failed" that looks like an outage rather than a routing problem.
+# Hosts with no IPv4 address are unaffected. Set false if you'd rather fix
+# it at the OS level (see README Troubleshooting).
+prefer_ipv4: true

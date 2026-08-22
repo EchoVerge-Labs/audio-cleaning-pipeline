@@ -1,6 +1,19 @@
 # Stage 2: sanity + corruption check
 audio_extensions: [".wav", ".mp3", ".m4a", ".opus"]
 
+# Stage 0/1 manifest to rejoin per-file metadata from. This stage globs a
+# directory rather than reading an upstream manifest (so a plain zip of
+# audio can be the entry point), which is also where per-file metadata
+# used to die: source_video_id, channel, and -- for sheet-driven runs --
+# language/genre never reached stages 8-10, which need them. When this is
+# set, each globbed file is rejoined to its upstream record by filename
+# stem (both stage 0 and stage 1 name downloads {source_video_id}.{ext})
+# and those fields ride along to the end of the pipeline.
+#
+# Leave null for zip uploads, which have no upstream manifest. The
+# Streamlit/Dagster runners set it automatically for Drive and sheet runs.
+upstream_manifest_path: null
+
 # Files with RMS energy (of the normalized [-1, 1] waveform) below this are
 # treated as dead silence and dropped.
 silence_rms_threshold: 0.001

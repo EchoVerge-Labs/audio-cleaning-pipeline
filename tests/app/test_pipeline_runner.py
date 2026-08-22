@@ -144,7 +144,10 @@ class TestRunPipeline:
 
         expected_order = ["stage1", "stage2", "stage3", "stage4", "stage5", "stage6", "stage7", "stage8", "stage9"]
         assert started == expected_order
-        assert skipped == []
+        # Stages that exist but don't apply to a Drive-folder run are
+        # reported skipped with a reason rather than silently omitted, so
+        # the UI can show them greyed out instead of missing.
+        assert [key for key, _ in skipped] == ["stage0", "stage10"]
         assert [key for key, _ in done] == expected_order
         assert results["stage1"]["passed"] == 2
         assert results["stage4"]["passed"] == 5
@@ -213,8 +216,9 @@ class TestRunPipeline:
             on_stage_skipped=lambda key, reason: skipped.append(key),
         )
 
-        assert skipped == ["stage1"]
+        assert skipped == ["stage0", "stage1", "stage10"]
         assert "stage1" not in results
+        assert "stage10" not in results
         assert seen_audio_dir["path"] == run_dir / "raw" / "uploaded"
         assert (seen_audio_dir["path"] / "clip.wav").read_bytes() == b"fake-bytes"
 
@@ -599,3 +603,89 @@ class TestStageRerunReady:
         Path(configs["stage8"]["output_manifest_path"]).parent.mkdir(parents=True, exist_ok=True)
         Path(configs["stage8"]["output_manifest_path"]).write_text("{}\n")
         assert stage_rerun_ready("stage9", run_dir, configs, "drive") is True
+
+
+class TestSheetFlow:
+    """The sheet-driven loop: stage0 -> 2..9 -> stage10, with stage2 wired
+    to rejoin stage0's metadata so language/genre reach the publish."""
+
+    @pytest.fixture
+    def stub_stages(self, monkeypatch):
+        calls = {}
+
+        def make(key, arity):
+            def fake(*args, dry_run=False, **kwargs):
+                calls[key] = {"args": [str(a) for a in args[:arity]], "kwargs": kwargs, "dry_run": dry_run}
+                return {"passed": 1, "dropped": 0, "total": 1}
+
+            return fake
+
+        # stage0 takes (config); the rest take (input_path, config).
+        monkeypatch.setattr(pipeline_runner, "run_stage0", make("stage0", 0))
+        for number in range(2, 11):
+            monkeypatch.setattr(pipeline_runner, f"run_stage{number}", make(f"stage{number}", 1))
+        return calls
+
+    def test_runs_stage0_through_stage10_in_order(self, tmp_path, stub_stages):
+        started, done, skipped = [], [], []
+
+        results = run_pipeline(
+            run_dir=tmp_path / "run",
+            input_kind="sheet",
+            on_stage_start=started.append,
+            on_stage_done=lambda key, summary: done.append(key),
+            on_stage_skipped=lambda key, reason: skipped.append(key),
+        )
+
+        expected = ["stage0"] + [f"stage{n}" for n in range(2, 11)]
+        assert started == expected
+        assert done == expected
+        assert skipped == ["stage1"]  # the Drive-folder front door isn't used here
+        assert set(results) == set(expected)
+
+    def test_stage2_globs_stage0_output_and_rejoins_its_manifest(self, tmp_path, stub_stages):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir, input_kind="sheet")
+
+        run_pipeline(run_dir=run_dir, input_kind="sheet", configs=configs)
+
+        assert stub_stages["stage2"]["args"] == [str(run_dir / "raw" / "stage0")]
+        # Without this, language/genre die at stage2's glob and stage10 has
+        # nowhere to publish to.
+        assert configs["stage2"]["upstream_manifest_path"] == str(
+            run_dir / "manifests" / "stage0_manifest.jsonl"
+        )
+
+    def test_stage10_reads_the_stage9_manifest(self, tmp_path, stub_stages):
+        run_dir = tmp_path / "run"
+        run_pipeline(run_dir=run_dir, input_kind="sheet")
+
+        assert stub_stages["stage10"]["args"] == [str(run_dir / "manifests" / "stage9_manifest.jsonl")]
+
+    def test_row_limit_and_tabs_reach_stage0s_config(self, tmp_path):
+        configs = build_stage_configs(
+            tmp_path / "run", input_kind="sheet", sheet_tabs=["YouTube-Tamil"], max_rows=1
+        )
+
+        assert configs["stage0"]["sheet_tabs"] == ["YouTube-Tamil"]
+        assert configs["stage0"]["max_rows"] == 1
+
+    def test_a_blank_spreadsheet_id_does_not_clobber_the_configured_one(self, tmp_path):
+        # An empty box in the UI should fall back to configs/stage0.yaml,
+        # not blank out the spreadsheet the pipeline is pointed at.
+        configs = build_stage_configs(tmp_path / "run", input_kind="sheet", spreadsheet_id="")
+        from src.stage0_sheet_intake.sheet_intake import load_config as load_stage0_config
+
+        assert configs["stage0"]["spreadsheet_id"] == load_stage0_config(
+            pipeline_runner.STAGE0_CONFIG_PATH
+        )["spreadsheet_id"]
+
+    def test_drive_and_zip_runs_do_not_publish(self, tmp_path, stub_stages):
+        monkey_configs = build_stage_configs(tmp_path / "d", input_kind="drive")
+        with pytest.raises(PipelineError) as exc:
+            run_single_stage("stage10", tmp_path / "d", monkey_configs, "drive")
+        assert "only runs for tracking-sheet input" in str(exc.value)
+
+    def test_zip_runs_leave_stage2s_upstream_manifest_unset(self, tmp_path):
+        configs = build_stage_configs(tmp_path / "run", input_kind="zip")
+        assert configs["stage2"]["upstream_manifest_path"] is None

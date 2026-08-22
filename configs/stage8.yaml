@@ -9,13 +9,14 @@
 # can't, since stage1 only dedups whole videos by filename, before any
 # audio is even downloaded.
 #
-# NOTE: group_by_field defaults to "channel", but that field is currently
-# only present on stage1's own manifest output -- stage2 globs audio_dir
-# directly rather than reading stage1's manifest, so channel/
-# source_video_id/license don't currently survive past stage2. Until
-# that's threaded through, group_by_field effectively falls back to
-# comparing across the whole corpus (set it to null explicitly to make
-# that intentional instead of accidental).
+# NOTE: group_by_field defaults to "channel", which reaches this stage
+# only when stage2 has `upstream_manifest_path` set -- stage2 globs
+# audio_dir rather than reading stage0/1's manifest, so without that join
+# channel/source_video_id/license don't survive past it and grouping
+# silently falls back to comparing across the whole corpus. The
+# Streamlit/Dagster runners set it for Drive and sheet-driven runs; a zip
+# upload has no upstream manifest, so set this to null explicitly for
+# those to make the corpus-wide comparison intentional.
 
 manifest_path: "data/manifests/stage7_manifest.jsonl"
 output_manifest_path: "data/manifests/stage8_manifest.jsonl"

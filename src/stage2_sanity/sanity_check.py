@@ -5,6 +5,18 @@ in the pipeline), verifies each file decodes, has non-zero duration, isn't
 dead silent, and reports a readable sample rate/channel count. Passing files
 are recorded in a manifest; failing files are logged with a reason and
 quarantined (moved, never deleted).
+
+Globbing a directory rather than reading an upstream manifest is what lets
+this stage be the entry point for a plain zip of audio, with no stage 0/1
+run behind it. The cost is that it's also where per-file metadata
+historically died: everything stage 0/1 knew about a file (source_video_id,
+channel, and -- since the sheet-driven front door -- its language and
+genre) got dropped here and never reached stages 8-10, which need it.
+`upstream_manifest_path` fixes that without giving up the glob: when set,
+each globbed file is rejoined to its upstream record by filename stem
+(stage 0 and stage 1 both name downloads `{source_video_id}.{ext}`), and
+those fields ride along in the output record. Left unset -- the zip-upload
+case -- this stage behaves exactly as it always did.
 """
 
 from __future__ import annotations
@@ -29,9 +41,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "manifest_path": "data/manifests/stage2_manifest.jsonl",
     "dropped_log_path": "data/logs/stage2_dropped.jsonl",
     "quarantine_dir": "data/quarantine/stage2",
+    "upstream_manifest_path": None,
 }
 
 STAGE_NAME = "stage2_sanity"
+
+# Fields this stage measures itself. An upstream record can't override
+# them -- a stale duration_s copied forward from stage 0 would quietly
+# outrank the one actually decoded here.
+_MEASURED_FIELDS = frozenset({"local_path", "duration_s", "sample_rate", "channels", "rms_energy"})
 
 
 class SanityCheckError(Exception):
@@ -135,6 +153,37 @@ def find_audio_files(audio_dir: Path, extensions: list[str]) -> list[Path]:
     return sorted(p for p in Path(audio_dir).rglob("*") if p.is_file() and p.suffix.lower() in exts)
 
 
+def load_upstream_metadata(upstream_manifest_path: Optional[Path]) -> dict[str, dict[str, Any]]:
+    """Read a stage 0/1 manifest into {filename stem: carry-forward fields}.
+
+    Keyed on the stem rather than the full path because stage 0/1 write
+    absolute paths at download time and this stage resolves its own, so
+    the two strings can differ (drive letter case, symlinks, a run dir
+    moved between machines) for the same file. The stem is
+    `source_video_id`, a hex digest -- unique per video by construction.
+    """
+    if upstream_manifest_path is None:
+        return {}
+
+    path = Path(upstream_manifest_path)
+    if not path.exists():
+        logger.warning("upstream_manifest_path %s doesn't exist; continuing without joined metadata", path)
+        return {}
+
+    metadata: dict[str, dict[str, Any]] = {}
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            record = json.loads(line)
+            local_path = record.get("local_path")
+            if not local_path:
+                continue
+            metadata[Path(local_path).stem] = {k: v for k, v in record.items() if k not in _MEASURED_FIELDS}
+    return metadata
+
+
 def _unique_destination(dest: Path) -> Path:
     """Avoid clobbering an existing quarantined file of the same name."""
     if not dest.exists():
@@ -161,6 +210,8 @@ def process(audio_dir: Path, config: dict[str, Any], dry_run: bool = False) -> d
     quarantine_dir = Path(config["quarantine_dir"])
     silence_rms_threshold = float(config["silence_rms_threshold"])
     extensions = config["audio_extensions"]
+    upstream = config.get("upstream_manifest_path")
+    upstream_metadata = load_upstream_metadata(Path(upstream) if upstream else None)
 
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     dropped_log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -185,6 +236,7 @@ def process(audio_dir: Path, config: dict[str, Any], dry_run: bool = False) -> d
 
             if reason is None:
                 record = {
+                    **upstream_metadata.get(path.stem, {}),
                     "local_path": local_path,
                     "duration_s": round(metrics.duration_s, 6),
                     "sample_rate": metrics.sample_rate,
@@ -232,6 +284,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override silence_rms_threshold from config",
     )
     parser.add_argument(
+        "--upstream-manifest",
+        type=Path,
+        default=None,
+        help="Stage 0/1 manifest to rejoin per-file metadata (language, genre, channel) from",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true", help="Log what would be dropped without moving files"
     )
     return parser
@@ -244,6 +302,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     config = load_config(args.config)
     if args.silence_rms_threshold is not None:
         config["silence_rms_threshold"] = args.silence_rms_threshold
+    if args.upstream_manifest is not None:
+        config["upstream_manifest_path"] = str(args.upstream_manifest)
 
     summary = process(args.audio_dir, config, dry_run=args.dry_run)
     logger.info("done: %s", summary)

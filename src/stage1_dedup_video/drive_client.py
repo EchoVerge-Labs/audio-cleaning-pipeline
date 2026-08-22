@@ -54,27 +54,16 @@ def extract_folder_id(folder_url_or_id: str) -> str:
 
 def get_credentials(credentials_path: Path, token_path: Path, scopes: List[str]) -> Any:
     """Load a cached OAuth token, refreshing it or running the installed-app
-    consent flow (opens a browser) if needed. Caches the resulting token to
-    `token_path` so later runs are non-interactive.
+    consent flow (opens a browser) if needed.
+
+    Kept as a name on this module because it started here, but the
+    implementation now lives in `src/integrations/google_auth.py` -- one
+    loader, one token file, shared with stage 0 and stage 10, which need
+    the same credentials with wider scopes.
     """
-    from google.auth.transport.requests import Request
-    from google.oauth2.credentials import Credentials
-    from google_auth_oauthlib.flow import InstalledAppFlow
+    from src.integrations.google_auth import get_credentials as _get_credentials
 
-    creds = None
-    if token_path.exists():
-        creds = Credentials.from_authorized_user_file(str(token_path), scopes)
-
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
-            flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), scopes)
-            creds = flow.run_local_server(port=0)
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        token_path.write_text(creds.to_json(), encoding="utf-8")
-
-    return creds
+    return _get_credentials(credentials_path, token_path, scopes)
 
 
 class GoogleDriveClient:
