@@ -14,10 +14,15 @@
 # Copy from the sheet URL: docs.google.com/spreadsheets/d/THIS_PART/edit
 spreadsheet_id: "1laVwuZHN3V8FcPX_6s3bo9lRAy34wnU0vyxuw9MzukM"
 
-# Tabs to scan. Empty = every tab in the spreadsheet. Naming them
-# explicitly is faster (one read per tab) and makes a bare `--row N`
-# unambiguous.
-sheet_tabs: []
+# Tabs to scan. Empty = every tab in the spreadsheet. Named explicitly
+# because the spreadsheet holds a dozen other tabs -- overviews, consent
+# logs, draft links, and the Pre-Processed-* tabs stage 10 writes clip
+# rows into. Scanning them all still works (a tab without source_url and
+# preprocess_check is skipped with a warning), it's just a wasted read per
+# tab. Naming them also makes a bare `--row N` unambiguous.
+sheet_tabs:
+  - "YouTube-Sinhala"
+  - "YouTube-Tamil"
 
 # OAuth installed-app credentials, shared with stage 1 and stage 10.
 # NOTE: the scopes below are wider than stage 1's original

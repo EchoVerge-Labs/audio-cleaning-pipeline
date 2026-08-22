@@ -47,6 +47,21 @@ HEADERS = [
     "preprocess_check",
     "preprocess_drive_link",
 ]
+# The Pre-Processed-<Language> tab: one row per *clip*, mirroring the
+# source schema. Stage 10 appends to it before it ticks the source row.
+CLIP_HEADERS = [
+    "source_id",
+    "source_url",
+    "language",
+    "title",
+    "genre",
+    "code_switching",
+    "duration_minutes",
+    "name_in_drive",
+    "size",
+    "stored_date",
+]
+SOURCE_ID = "row-uuid-42"
 
 
 def _wav_bytes(tmp_path: Path) -> bytes:
@@ -79,10 +94,11 @@ def google(tmp_path):
 
     sheets = FakeSheetsClient(
         {
+            "Pre-Processed-Tamil": [CLIP_HEADERS],
             "YouTube-Tamil": [
                 HEADERS,
                 [
-                    "",
+                    SOURCE_ID,
                     f"https://drive.google.com/file/d/{raw.id}/view?usp=drivesdk",
                     "Tamil",
                     "",
@@ -167,10 +183,29 @@ def test_one_sheet_row_travels_all_the_way_to_a_published_drive_folder(tmp_path,
         == "Pre Processed Data/Tamil/news/2024-05-06_Budget-debate-highlights_Lanka-News"
     )
 
-    # --- and the sheet row now reflects it ---------------------------
+    # --- and both halves of the sheet now reflect it -----------------
     row = sheets.read_table("YouTube-Tamil").rows[0]
     assert row.get("preprocess_check") == "True"
     assert row.get("preprocess_drive_link") == published["drive_folder_url"]
+
+    # The clip's own row in the corpus tab: the source row's metadata
+    # carried down (source_id came off the sheet and never entered a
+    # manifest), plus what the run measured about this clip specifically.
+    assert summary["clip_rows_written"] == 1
+    (clip_row,) = sheets.read_table("Pre-Processed-Tamil").rows
+    assert clip_row.get("source_id") == SOURCE_ID
+    assert clip_row.get("language") == "Tamil"
+    assert clip_row.get("genre") == "news"
+    assert clip_row.get("name_in_drive") == Path(clip["local_path"]).name
+    # A 1s clip, in minutes, at the 4-decimal resolution stage 10 writes.
+    assert float(clip_row.get("duration_minutes")) == pytest.approx(1 / 60, abs=1e-4)
+    # Stage 6 tagged it Tamil with English mixed in -- rendered in the
+    # sheet's own spelling, and tagged, never a reason to drop the clip.
+    assert clip_row.get("code_switching") == "tamil"
+    uploaded_clip = next(
+        item for item in drive.list_children(published["drive_folder_id"]) if item.name.endswith(".wav")
+    )
+    assert clip_row.get("source_url") == uploaded_clip.web_view_link
 
 
 def test_a_second_run_finds_nothing_left_to_do(tmp_path, google):

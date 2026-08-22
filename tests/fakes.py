@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.integrations.drive_store import FOLDER_MIME_TYPE, DriveError, DriveItem, match_folder
-from src.integrations.sheets_client import SheetTable, build_table
+from src.integrations.sheets_client import SheetTable, build_row_values, build_table
 
 
 class FakeSheetsClient:
@@ -22,6 +22,7 @@ class FakeSheetsClient:
     def __init__(self, tabs: Dict[str, List[List[Any]]]):
         self.tabs = {tab: [list(row) for row in rows] for tab, rows in tabs.items()}
         self.updates: List[tuple] = []  # (tab, row_number, {header: value})
+        self.appends: List[tuple] = []  # (tab, {header: value})
 
     def list_tabs(self) -> List[str]:
         return list(self.tabs)
@@ -40,6 +41,16 @@ class FakeSheetsClient:
         for header, value in updates.items():
             row[table.column_index(header)] = value
         self.updates.append((table.tab, row_number, dict(updates)))
+
+    def append_rows(self, table: SheetTable, rows: List[Dict[str, Any]]) -> int:
+        # Appended into the same grid the reads come from, so a test can
+        # run process() twice and have the second run see the first run's
+        # clip rows -- which is the whole rerun invariant worth testing.
+        grid = self.tabs[table.tab]
+        for row in rows:
+            grid.append(build_row_values(table, row))
+            self.appends.append((table.tab, dict(row)))
+        return len(rows)
 
 
 class FakeDriveStore:

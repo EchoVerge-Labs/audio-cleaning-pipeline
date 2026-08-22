@@ -6,7 +6,8 @@ Takes one of three inputs:
 
 - the tracking spreadsheet (stage0 picks every row whose preprocess_check
   is unset -> stage2 ... stage9 -> stage10 uploads each video's clips to
-  Pre Processed Data/<Language>/<Genre>/ and ticks the row);
+  Pre Processed Data/<Language>/<Genre>/, appends a row per clip to
+  Pre-Processed-<Language>, and ticks the source row);
 - a Google Drive folder link (stage1 dedup -> stage2 ... stage9);
 - a zip of audio files (stage1 is skipped -- its dedup keys off scraped
   Drive filenames, which a zip upload has no reason to follow -- straight

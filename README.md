@@ -22,7 +22,7 @@ per-clip metadata schema, and the "tag, don't drop" conventions).
 | 8 | Segment-level dedup | `src/stage8_dedup_segment` | Spectral-fingerprint dedup, grouped by channel — catches reused jingles/intros stage 1 can't |
 | 9 | Quality tag | `src/stage9_quality_tag` | DNSMOS (`speechmos`) — tags `quality_score`, doesn't filter |
 | — | Manual spot-check | manual | ~20 random clips per source before promotion — do this before stage 10 |
-| 10 | Publish + sheet writeback | `src/stage10_publish` | Upload each video's clips to `Pre Processed Data/<Language>/<Genre>/`, tick `preprocess_check`, write the folder link to `preprocess_drive_link` |
+| 10 | Publish + sheet writeback | `src/stage10_publish` | Upload each video's clips to `Pre Processed Data/<Language>/<Genre>/`, append one row per clip to `Pre-Processed-<Language>`, then tick the video's `preprocess_check` |
 
 Each stage is a standalone, pure function over a manifest (jsonl) and can
 be run independently — see [Running a stage directly](#running-a-stage-directly).
@@ -57,8 +57,31 @@ sheet row (preprocess_check blank)
       └─ stages 2-9  clean, segment, tag
           └─ stage 10  upload the clips to
                        Pre Processed Data/<Language>/<Genre>/<video>/
-                       tick preprocess_check, write preprocess_drive_link
+                       append one Pre-Processed-<Language> row per clip
+                       tick the video's preprocess_check
 ```
+
+One video becomes many clips, so the writeback has two halves. The
+`YouTube-<Language>` tabs stay **one row per video** and only ever get
+ticked. Every per-clip detail lands in `Pre-Processed-Sinhala` /
+`Pre-Processed-Tamil` — **one row per clip**, mirroring the source
+schema:
+
+| Column | Where the value comes from |
+| --- | --- |
+| `source_id`, `title`, `genre`, `language`, `speaking_style`, `speaker_count`, `speaker_gender`, `acoustic_condition`, `language_formality`, `accent_or_region`, `uploaded_date` | Inherited verbatim from the video's `YouTube-*` row — they describe the source, so they stay true of every clip cut from it. Sharing `source_id` is what makes "all clips from this row" a lookup. |
+| `source_url` | The **clip's** own Drive file link |
+| `name_in_drive` | The clip filename — also the key that stops a rerun duplicating rows |
+| `duration_minutes`, `size` | Measured on the clip |
+| `code_switching` | Stage 6's `matrix_language` + `embedded_languages`, rendered as `sinhala-english`. Falls back to the source row's value when stage 6 didn't tag the clip. |
+| `stored_date` | When the run published it |
+
+Which columns are inherited and which are derived is config
+(`clip_inherited_columns` / `clip_derived_columns` in
+`configs/stage10.yaml`), not code. `preprocess_drive_link` on the source
+row is written only if that column still exists — `YouTube-Sinhala` has
+dropped it now that the clip rows carry per-clip links, `YouTube-Tamil`
+still has it, and stage 10 handles both.
 
 Columns are matched **by header name**, case- and punctuation-insensitively
 (`Preprocess Check` finds `preprocess_check`), so inserting or renaming
@@ -199,14 +222,21 @@ poetry run python -m src.stage9_quality_tag
 # 5. See where they'd land, without uploading or touching the sheet.
 poetry run python -m src.stage10_publish --dry-run
 
-# 6. Publish for real: uploads the clips and ticks that one row.
+# 6. Publish for real: uploads the clips, writes their Pre-Processed
+#    rows, then ticks that one source row.
 poetry run python -m src.stage10_publish
 ```
 
 To target a specific row instead of "the first pending one", use
 `--row 'YouTube-Tamil!7'` (or `--row 7` with `--tab YouTube-Tamil`).
 `--no-sheet-update` on stage 10 uploads to Drive but leaves the sheet
-alone.
+alone; `update_clip_sheet: false` in the config keeps the tick while
+leaving the `Pre-Processed-*` tabs untouched.
+
+Reruns resume rather than duplicate, on both sides: clip names already in
+the Drive folder aren't re-uploaded, and clip rows whose `name_in_drive`
+is already in the `Pre-Processed-*` tab aren't re-appended. So if a run
+dies halfway, just run it again.
 
 ### Frontend
 

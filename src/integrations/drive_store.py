@@ -136,6 +136,16 @@ def folder_url(folder_id: str) -> str:
     return f"https://drive.google.com/drive/folders/{folder_id}"
 
 
+def file_url(file_id: str) -> str:
+    """The `/file/d/<id>/view` link for a Drive file.
+
+    Only a fallback: an uploaded or listed file normally carries its own
+    `web_view_link`. This covers the case where the API answered without
+    that field, so a clip row never lands in the sheet with a blank link.
+    """
+    return f"https://drive.google.com/file/d/{file_id}/view"
+
+
 def match_folder(children: Iterable[DriveItem], name: str) -> Optional[DriveItem]:
     """Pick the subfolder whose name matches `name` leniently.
 

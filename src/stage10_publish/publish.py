@@ -17,11 +17,22 @@ folder tree is that a clip's language and genre are known, not inferred.
 Two ordering rules matter and are deliberate:
 
 - the sheet row is only ticked *after* every clip for it uploaded
-  successfully, so a half-uploaded video stays visibly pending and gets
-  picked up again on the next run rather than being marked done with
-  clips missing;
-- uploads skip clip names already present in the target folder, so a rerun
+  successfully *and* every clip's row landed in the Pre-Processed tab, so
+  a half-published video stays visibly pending and gets picked up again on
+  the next run rather than being marked done with clips missing;
+- uploads skip clip names already present in the target folder, and clip
+  rows skip keys already present in the Pre-Processed tab, so a rerun
   after a partial failure resumes instead of duplicating what landed.
+
+The writeback has two halves, because one video becomes many clips. On the
+`YouTube-<Language>` row -- one row per *video* -- only `preprocess_check`
+is ticked. The per-*clip* detail goes to `Pre-Processed-<Language>`, one
+appended row per clip, mirroring the source row's descriptive columns and
+overriding the ones this run actually measured (see `clip_rows.py`).
+`preprocess_drive_link` is written only if that column still exists on the
+source tab: it was removed from `YouTube-Sinhala` once the clip rows
+started carrying per-clip Drive links, and a stage that hard-required it
+would fail the whole tab over a column nobody needs any more.
 """
 
 from __future__ import annotations
@@ -31,6 +42,7 @@ import json
 import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -47,10 +59,24 @@ from src.integrations.drive_store import (
     resolve_folder_path,
     safe_filename,
 )
+from src.stage10_publish.clip_rows import (
+    DEFAULT_CLIP_COLUMNS,
+    DEFAULT_CLIP_DERIVED,
+    DEFAULT_CLIP_INHERITED,
+    DEFAULT_CLIP_ROW_KEY,
+    DEFAULT_LANGUAGE_CODE_NAMES,
+    build_clip_row,
+    existing_row_keys,
+    new_rows,
+    row_keys,
+    resolve_clip_tab,
+)
 from src.compat import prefer_ipv4
 from src.integrations.google_auth import DEFAULT_SCOPES, GoogleAuthError
 from src.integrations.sheets_client import (
     GoogleSheetsClient,
+    SheetRow,
+    SheetTable,
     SheetsClient,
     SheetsError,
     resolve_columns,
@@ -61,10 +87,15 @@ logger = logging.getLogger(__name__)
 
 STAGE_NAME = "stage10_publish"
 
-# The two columns this stage writes. Reading is by header name (see
-# sheets_client), so inserting or reordering columns in the sheet doesn't
-# break the writeback.
-WRITEBACK_COLUMNS = ("preprocess_check", "preprocess_drive_link")
+# The columns this stage writes on the source (YouTube-*) row. Reading is
+# by header name (see sheets_client), so inserting or reordering columns
+# in the sheet doesn't break the writeback.
+#
+# Only `preprocess_check` is required: `preprocess_drive_link` is written
+# when the tab still has that column and skipped when it doesn't. The
+# per-clip Drive links live on the Pre-Processed-* rows now, so the source
+# tabs are free to drop it -- YouTube-Sinhala already has.
+WRITEBACK_REQUIRED = ("preprocess_check",)
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "manifest_path": "data/manifests/stage9_manifest.jsonl",
@@ -88,6 +119,25 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "skip_existing_uploads": True,
     "update_sheet": True,
     "done_value": True,
+    # -- the per-clip half of the writeback (see clip_rows.py) ---------
+    "update_clip_sheet": True,
+    # Language -> the tab its clip rows are appended to. A language with
+    # no tab here publishes to Drive and ticks its row as usual, and says
+    # so in the log -- an unmapped language is a config gap, not a reason
+    # to withhold the upload.
+    "clip_sheet_tabs": {
+        "Sinhala": "Pre-Processed-Sinhala",
+        "Tamil": "Pre-Processed-Tamil",
+    },
+    "clip_columns": dict(DEFAULT_CLIP_COLUMNS),
+    "clip_inherited_columns": list(DEFAULT_CLIP_INHERITED),
+    "clip_derived_columns": list(DEFAULT_CLIP_DERIVED),
+    "clip_row_key": DEFAULT_CLIP_ROW_KEY,
+    "language_code_names": dict(DEFAULT_LANGUAGE_CODE_NAMES),
+    # strftime pattern for the clip row's `stored_date`. USER_ENTERED
+    # makes Sheets parse this back into a real date, so the column keeps
+    # whatever date format it already has. null = leave the cell alone.
+    "clip_stored_date_format": "%Y-%m-%d %H:%M:%S",
     "prefer_ipv4": True,
 }
 
@@ -236,6 +286,145 @@ def resolve_target_folder(store: DriveStore, group: ClipGroup, config: Dict[str,
     return existing if existing is not None else store.create_folder(name, genre_folder_id)
 
 
+@dataclass
+class SourceTab:
+    """A `YouTube-*` tab, read once per run and reused by every group in it.
+
+    Two column mappings, resolved against the same table for two different
+    jobs: `writeback` finds the cells this stage ticks, `inherit` finds the
+    descriptive cells each clip row copies down. They're separate because
+    the two tabs are addressed by different logical vocabularies -- the
+    source tab has `preprocess_check`, the Pre-Processed tab has
+    `duration_minutes`, and neither has the other's.
+    """
+
+    table: SheetTable
+    writeback: Dict[str, str]
+    inherit: Dict[str, str]
+    rows: Dict[int, SheetRow]
+
+
+@dataclass
+class ClipTab:
+    """A `Pre-Processed-*` tab, plus the row keys already in it.
+
+    `seen` starts as what the tab holds and grows as this run appends, so
+    a rerun -- or a second group writing a clip name a first one already
+    wrote -- appends only what's genuinely new without re-reading the tab
+    between groups.
+    """
+
+    table: SheetTable
+    resolved: Dict[str, str]
+    key_header: str
+    seen: set
+
+
+def load_source_tab(
+    sheets_client: SheetsClient,
+    cache: Dict[str, SourceTab],
+    tab: str,
+    columns: Dict[str, str],
+    clip_columns: Dict[str, str],
+) -> SourceTab:
+    """Read (and cache) a source tab, resolving both column mappings on it."""
+    cached = cache.get(tab)
+    if cached is not None:
+        return cached
+
+    table = sheets_client.read_table(tab)
+    # Resolve to the header names as they actually appear in this tab, so
+    # the write lands in the right column even if it's spelled
+    # "Preprocess Check" there. `resolve_columns` drops the optional ones
+    # the tab doesn't have rather than failing.
+    source_tab = SourceTab(
+        table=table,
+        writeback=resolve_columns(table, columns, WRITEBACK_REQUIRED),
+        inherit=resolve_columns(table, clip_columns, ()),
+        rows={row.row_number: row for row in table.rows},
+    )
+    cache[tab] = source_tab
+    return source_tab
+
+
+def load_clip_tab(
+    sheets_client: SheetsClient,
+    cache: Dict[str, ClipTab],
+    tab: str,
+    clip_columns: Dict[str, str],
+    key_logical: str,
+) -> ClipTab:
+    """Read (and cache) a Pre-Processed tab and the clip keys already in it."""
+    cached = cache.get(tab)
+    if cached is not None:
+        return cached
+
+    table = sheets_client.read_table(tab)
+    if not table.headers:
+        raise SheetsError(
+            f"tab {tab!r} has no header row -- stage 10 appends under existing headers "
+            f"and won't invent a schema for the corpus"
+        )
+
+    resolved = resolve_columns(table, clip_columns, ())
+    key_header = resolved.get(key_logical, "")
+    if not key_header:
+        # Without a key column a rerun can't tell an already-written clip
+        # from a new one, so it would duplicate every row. Loud, because
+        # the duplicates would be tedious to unpick by hand.
+        raise SheetsError(
+            f"tab {tab!r} has no {clip_columns.get(key_logical, key_logical)!r} column; "
+            f"stage 10 needs it to tell clip rows apart on a rerun"
+        )
+
+    clip_tab = ClipTab(
+        table=table,
+        resolved=resolved,
+        key_header=key_header,
+        seen=existing_row_keys(table, key_header),
+    )
+    cache[tab] = clip_tab
+    return clip_tab
+
+
+def append_clip_rows(
+    sheets_client: SheetsClient,
+    clip_tab: ClipTab,
+    group: ClipGroup,
+    source_tab: SourceTab,
+    uploaded: Dict[str, DriveItem],
+    config: Dict[str, Any],
+    stored_date: str,
+) -> int:
+    """Append one Pre-Processed row per clip in `group`, returning the count.
+
+    Runs *before* the source row is ticked: if this raises, the row stays
+    pending and the next run finishes the job, appending only the clip
+    rows that didn't make it (see `ClipTab.seen`).
+    """
+    parent_row = source_tab.rows.get(group.sheet_row) if group.sheet_row is not None else None
+
+    rows = [
+        build_clip_row(
+            record=record,
+            parent_row=parent_row,
+            clip_resolved=clip_tab.resolved,
+            parent_resolved=source_tab.inherit,
+            drive_item=uploaded.get(Path(str(record.get("local_path") or "")).name),
+            config=config,
+            stored_date=stored_date,
+        )
+        for record in group.records
+    ]
+
+    fresh = new_rows(rows, clip_tab.key_header, clip_tab.seen)
+    written = sheets_client.append_rows(clip_tab.table, fresh)
+    # Committed only now: if the append raised, this run leaves the tab's
+    # keys as it found them and the retry re-appends the whole group.
+    clip_tab.seen |= row_keys(fresh, clip_tab.key_header)
+    return written
+
+
 def write_sidecar(group: ClipGroup, dest_dir: Path, filename: str) -> Path:
     """Write the group's clip metadata next to the clips, for upload.
 
@@ -301,10 +490,22 @@ def process(
         )
 
     columns = {**DEFAULT_COLUMNS, **(config.get("columns") or {})}
-    tables: Dict[str, Any] = {}
+    clip_columns = {**DEFAULT_CLIP_COLUMNS, **(config.get("clip_columns") or {})}
+    clip_sheet_tabs = config.get("clip_sheet_tabs") or {}
+    clip_row_key = str(config.get("clip_row_key") or DEFAULT_CLIP_ROW_KEY)
+    update_clip_sheet = update_sheet and bool(config.get("update_clip_sheet", True))
+    # One timestamp for the whole run, so every clip published together
+    # carries the same `stored_date` -- a run is the unit that happened,
+    # not the individual append.
+    stored_date_format = config.get("clip_stored_date_format")
+    stored_date = datetime.now().strftime(str(stored_date_format)) if stored_date_format else ""
+
+    source_tabs: Dict[str, SourceTab] = {}
+    clip_tabs: Dict[str, ClipTab] = {}
     passed = 0
     dropped = 0
     uploaded_clips = 0
+    clip_rows_written = 0
 
     with output_manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
         "w", encoding="utf-8"
@@ -342,9 +543,10 @@ def process(
                         folder.name,
                     )
                     group_uploaded = len(group.records)
+                    uploaded_items: Dict[str, DriveItem] = {}
                 else:
                     folder = resolve_target_folder(drive_store, group, config)
-                    group_uploaded = _upload_group(drive_store, group, folder, config)
+                    group_uploaded, uploaded_items = _upload_group(drive_store, group, folder, config)
             except (GroupError, DriveError) as exc:
                 reason = exc.reason if isinstance(exc, GroupError) else "upload_failed"
                 log_dropped(group, reason, detail=str(exc))
@@ -354,34 +556,61 @@ def process(
 
             link = folder.web_view_link or folder_url(folder.id)
 
-            # Only now, with every clip for this video safely in Drive, is
-            # the row marked done -- a partial upload must stay pending.
+            # Only now, with every clip for this video safely in Drive,
+            # does the bookkeeping run: first a Pre-Processed row per
+            # clip, then -- and only if that succeeded -- the tick. A
+            # partial publish must stay visibly pending.
             sheet_updated = False
+            clip_rows_added = 0
+            clip_tab_name = ""
             if update_sheet and group.sheet_tab and group.sheet_row is not None:
                 try:
-                    cached = tables.get(group.sheet_tab)
-                    if cached is None:
-                        table = sheets_client.read_table(group.sheet_tab)
-                        # Resolve to the header names as they actually
-                        # appear in this tab, so the write lands in the
-                        # right column even if it's spelled
-                        # "Preprocess Check" there.
-                        cached = (table, resolve_columns(table, columns, WRITEBACK_COLUMNS))
-                        tables[group.sheet_tab] = cached
-                    table, resolved = cached
-                    sheets_client.update_row(
-                        table,
-                        group.sheet_row,
-                        {
-                            resolved["preprocess_check"]: config.get("done_value", True),
-                            resolved["preprocess_drive_link"]: link,
-                        },
+                    source_tab = load_source_tab(
+                        sheets_client, source_tabs, group.sheet_tab, columns, clip_columns
                     )
+
+                    if update_clip_sheet:
+                        clip_tab_name = resolve_clip_tab(group.language, clip_sheet_tabs)
+                        if not clip_tab_name:
+                            # Not a drop: the clips are published and the
+                            # row really is done. An unmapped language is
+                            # a config gap to fix, and the log says so.
+                            logger.warning(
+                                "no clip_sheet_tabs entry for language %r -- clips published, "
+                                "but no per-clip rows written",
+                                group.language,
+                            )
+                        else:
+                            clip_tab = load_clip_tab(
+                                sheets_client, clip_tabs, clip_tab_name, clip_columns, clip_row_key
+                            )
+                            clip_rows_added = append_clip_rows(
+                                sheets_client,
+                                clip_tab,
+                                group,
+                                source_tab,
+                                uploaded_items,
+                                config,
+                                stored_date,
+                            )
+
+                    updates: Dict[str, Any] = {
+                        source_tab.writeback["preprocess_check"]: config.get("done_value", True)
+                    }
+                    # Written only while the column still exists; the
+                    # per-clip links on the Pre-Processed rows are what
+                    # replaced it.
+                    link_header = source_tab.writeback.get("preprocess_drive_link")
+                    if link_header:
+                        updates[link_header] = link
+
+                    sheets_client.update_row(source_tab.table, group.sheet_row, updates)
                     sheet_updated = True
                 except SheetsError as exc:
                     # The clips are in Drive; only the bookkeeping failed.
                     # Logged (not dropped) so the run reports the upload
-                    # honestly, and the still-unticked row gets retried.
+                    # honestly, and the still-unticked row gets retried --
+                    # which is also what re-attempts the clip rows.
                     log_dropped(group, "sheet_update_failed", detail=str(exc), drive_folder_url=link)
                     logger.warning("sheet writeback failed for row %s of %r: %s", group.sheet_row, group.sheet_tab, exc)
 
@@ -399,18 +628,22 @@ def process(
                         "sheet_tab": group.sheet_tab,
                         "sheet_row": group.sheet_row,
                         "sheet_updated": sheet_updated,
+                        "clip_sheet_tab": clip_tab_name,
+                        "clip_rows_added": clip_rows_added,
                     }
                 )
                 + "\n"
             )
             uploaded_clips += group_uploaded
+            clip_rows_written += clip_rows_added
             passed += 1
 
     logger.info(
-        "%s: %d video(s) published (%d clips), %d dropped, %d total",
+        "%s: %d video(s) published (%d clips uploaded, %d clip row(s) written), %d dropped, %d total",
         STAGE_NAME,
         passed,
         uploaded_clips,
+        clip_rows_written,
         dropped,
         len(groups),
     )
@@ -419,11 +652,19 @@ def process(
         "dropped": dropped,
         "total": len(groups),
         "clips_uploaded": uploaded_clips,
+        "clip_rows_written": clip_rows_written,
     }
 
 
-def _upload_group(store: DriveStore, group: ClipGroup, folder: DriveItem, config: Dict[str, Any]) -> int:
-    """Upload every clip (plus the sidecar) into `folder`, returning the count.
+def _upload_group(
+    store: DriveStore, group: ClipGroup, folder: DriveItem, config: Dict[str, Any]
+) -> tuple[int, Dict[str, DriveItem]]:
+    """Upload every clip (plus the sidecar) into `folder`.
+
+    Returns `(newly uploaded count, {clip filename: Drive item})`. The map
+    covers *every* clip in the group, skipped ones included, because the
+    clip's Drive link goes into its Pre-Processed row whether this run put
+    it there or a previous one did.
 
     Clip names already present in the folder are skipped when
     `skip_existing_uploads` is on, so rerunning after a partial failure
@@ -435,30 +676,32 @@ def _upload_group(store: DriveStore, group: ClipGroup, folder: DriveItem, config
     # Listed unconditionally, not just when skip_existing_uploads is on:
     # the sidecar needs to know whether to replace an existing copy either
     # way, since Drive would otherwise accept a same-named second one.
-    existing: Dict[str, str] = {item.name: item.id for item in store.list_children(folder.id)}
+    existing: Dict[str, DriveItem] = {item.name: item for item in store.list_children(folder.id)}
     skip_existing = bool(config.get("skip_existing_uploads", True))
 
     uploaded = 0
+    items: Dict[str, DriveItem] = {}
     for clip_path in group.clip_paths:
         if not clip_path.exists():
             raise GroupError("missing_clip_file", f"stage 9 manifest points at a missing file: {clip_path}")
         if skip_existing and clip_path.name in existing:
             logger.info("skipping %s, already in Drive folder %s", clip_path.name, folder.id)
+            items[clip_path.name] = existing[clip_path.name]
             continue
-        store.upload_file(clip_path, clip_path.name, folder.id)
+        items[clip_path.name] = store.upload_file(clip_path, clip_path.name, folder.id)
         uploaded += 1
 
     if config.get("upload_metadata_sidecar", True):
         metadata_filename = str(config["metadata_filename"])
         sidecar_dir = Path(config["sidecar_dir"]) / (group.source_video_id or safe_filename(group.raw_stem))
         sidecar = write_sidecar(group, sidecar_dir, metadata_filename)
-        existing_id = existing.get(metadata_filename)
-        if existing_id:
-            store.update_file(sidecar, existing_id)
+        existing_sidecar = existing.get(metadata_filename)
+        if existing_sidecar is not None:
+            store.update_file(sidecar, existing_sidecar.id)
         else:
             store.upload_file(sidecar, metadata_filename, folder.id)
 
-    return uploaded
+    return uploaded, items
 
 
 def load_config(config_path: Optional[Path]) -> Dict[str, Any]:
@@ -466,9 +709,13 @@ def load_config(config_path: Optional[Path]) -> Dict[str, Any]:
     if config_path is not None and Path(config_path).exists():
         with Path(config_path).open("r", encoding="utf-8") as f:
             user_config = yaml.safe_load(f) or {}
+        # Both column maps are nested: a config that renames one header
+        # shouldn't wipe out the defaults for all the others.
         columns = {**DEFAULT_COLUMNS, **(user_config.pop("columns", None) or {})}
+        clip_columns = {**DEFAULT_CLIP_COLUMNS, **(user_config.pop("clip_columns", None) or {})}
         config.update(user_config)
         config["columns"] = columns
+        config["clip_columns"] = clip_columns
     return config
 
 

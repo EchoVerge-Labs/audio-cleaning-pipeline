@@ -44,9 +44,12 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
 10. **manual spot-check** — ~20 random clips per source, human review, 
     before promoting to the clean corpus, then **publish**: upload each
     video's clips to `Pre Processed Data/<Language>/<Genre>/<video>/` in
-    Drive, tick that row's `preprocess_check`, and write the folder link
-    into `preprocess_drive_link`. The code half (`src/stage10_publish/`)
-    automates the promotion, not the review — do the spot-check first.
+    Drive, append one row per clip to the `Pre-Processed-<Language>` tab,
+    and tick that video's `preprocess_check`. One video becomes many
+    clips, so the writeback is split: `YouTube-<Language>` stays one row
+    per video and only gets ticked, `Pre-Processed-<Language>` is one row
+    per clip. The code half (`src/stage10_publish/`) automates the
+    promotion, not the review — do the spot-check first.
 
 ## Non-negotiable conventions
 - Every stage is a pure function over a manifest (jsonl): never mutate 
@@ -70,7 +73,18 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
   the sheet is hand-edited and columns get inserted and renamed. Same for 
   Drive folders, matched leniently on name (`news` finds `News`).
 - Only tick `preprocess_check` **after** every clip for that video has 
-  uploaded. A half-published video must stay visibly pending.
+  uploaded *and* has its row in `Pre-Processed-<Language>`. A half-
+  published video must stay visibly pending.
+- A `Pre-Processed-*` row's fields are either **inherited** from the 
+  video's `YouTube-*` row (things describing the source that the pipeline 
+  can't measure — `speaking_style`, `speaker_gender`, `acoustic_condition`, 
+  …) or **derived** from the clip (`duration_minutes`, `size`, its own 
+  `source_url`, `code_switching` from stage 6). Which is which is config, 
+  not code: `clip_inherited_columns` / `clip_derived_columns`. Clips share 
+  their video's `source_id` and are told apart by `name_in_drive`.
+- Stage 10 never adds a column or a tab to the spreadsheet. A logical 
+  field with no column in the `Pre-Processed-*` tab is skipped, and a 
+  missing tab is an error — same reasoning as genre folders in Drive.
 - Track final corpus + metadata with DVC, remote is DagsHub.
 
 ## Stack
@@ -96,6 +110,12 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
   unrecognized genre is a typo far more often than it's a new category, 
   and a stray folder in the corpus tree is harder to notice than a drop 
   in the log. `create_missing_genre_folders` exists for the deliberate case.
+- Don't write per-clip detail onto the `YouTube-*` rows. Those are one 
+  row per *video*; a video can produce hundreds of clips, and the whole 
+  reason `Pre-Processed-Sinhala`/`Pre-Processed-Tamil` exist is to hold 
+  the per-clip rows. `preprocess_drive_link` is the leftover of the old 
+  one-link-per-video shape: write it only where the column still exists, 
+  and never make it required.
 - Don't have stage 2 read an upstream manifest *instead of* globbing — the 
   glob is what lets a plain zip of audio be an entry point. The 
   `upstream_manifest_path` join is additive and defaults off.

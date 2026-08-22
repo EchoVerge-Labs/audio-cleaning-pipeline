@@ -99,6 +99,8 @@ class SheetsClient(Protocol):
 
     def update_row(self, table: SheetTable, row_number: int, updates: Dict[str, Any]) -> None: ...
 
+    def append_rows(self, table: SheetTable, rows: List[Dict[str, Any]]) -> int: ...
+
 
 def build_table(tab: str, values: List[List[Any]]) -> SheetTable:
     """Turn a raw `values.get` grid into a SheetTable.
@@ -122,6 +124,22 @@ def build_table(tab: str, values: List[List[Any]]) -> SheetTable:
         rows.append(SheetRow(tab=tab, row_number=row_number, values=cells))
 
     return SheetTable(tab=tab, headers=headers, rows=rows)
+
+
+def build_row_values(table: SheetTable, values: Dict[str, Any]) -> List[Any]:
+    """Order a `{header: value}` mapping into a cell list for `table`.
+
+    The inverse of `build_table`'s per-row parsing: appending a row means
+    handing Sheets a positional list, so the header-addressed mapping the
+    rest of this module works in has to be placed back into column order
+    exactly once, here. Headers the table doesn't have raise via
+    `column_index` rather than silently shifting every later cell one
+    column left.
+    """
+    row: List[Any] = [""] * len(table.headers)
+    for header, value in values.items():
+        row[table.column_index(header)] = value
+    return row
 
 
 def is_done(value: Any, done_values: Iterable[str]) -> bool:
@@ -247,3 +265,31 @@ class GoogleSheetsClient:
             raise SheetsError(
                 f"failed to update row {row_number} of tab {table.tab!r} ({', '.join(updates)}): {exc}"
             ) from exc
+
+    def append_rows(self, table: SheetTable, rows: List[Dict[str, Any]]) -> int:
+        """Append `{header: value}` rows below whatever the tab already holds.
+
+        One API call for the whole batch -- a long video can produce
+        hundreds of clips, and a call per clip would both be slow and
+        spend the write quota for no reason. `INSERT_ROWS` makes Sheets
+        add rows rather than overwrite anything sitting below the table,
+        so a hand-kept note further down the tab survives the append.
+        """
+        if not rows:
+            return 0
+
+        try:
+            self._service.spreadsheets().values().append(
+                spreadsheetId=self.spreadsheet_id,
+                range=quote_tab(table.tab),
+                # USER_ENTERED for the same reason as update_row: a link
+                # becomes a live link and a date string becomes a real
+                # date, exactly as if a person had typed the cell.
+                valueInputOption="USER_ENTERED",
+                insertDataOption="INSERT_ROWS",
+                body={"values": [build_row_values(table, row) for row in rows]},
+            ).execute()
+        except Exception as exc:
+            raise SheetsError(f"failed to append {len(rows)} row(s) to tab {table.tab!r}: {exc}") from exc
+
+        return len(rows)

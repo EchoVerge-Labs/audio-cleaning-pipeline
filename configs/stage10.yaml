@@ -2,9 +2,14 @@
 #
 # Reads the stage 9 manifest, groups the surviving clips back by the source
 # video they were cut from, uploads each group into
-# Pre Processed Data/<Language>/<Genre>/<video>/ in Drive, then ticks that
-# video's preprocess_check box and writes the folder link into
-# preprocess_drive_link on its sheet row.
+# Pre Processed Data/<Language>/<Genre>/<video>/ in Drive, then does the
+# two-part writeback: one row per clip appended to Pre-Processed-<Language>,
+# and preprocess_check ticked on the video's YouTube-<Language> row.
+#
+# The split exists because one video becomes many clips. The YouTube-* tabs
+# stay one row per video and only ever get ticked; every per-clip detail
+# (its own Drive link, duration, size, code-switching tags) lives on the
+# Pre-Processed-* row for that clip.
 #
 # Language and genre are read off the clip records (stage 0 stamped them
 # from the sheet; stage 2's upstream_manifest_path rejoined them after the
@@ -27,9 +32,13 @@ scopes:
   - "https://www.googleapis.com/auth/drive"
   - "https://www.googleapis.com/auth/spreadsheets"
 
-# Only preprocess_check and preprocess_drive_link are written; the rest of
-# the mapping is inherited from stage 0's defaults and shown here for
-# reference. Matching ignores case, spacing, and punctuation.
+# Columns on the source (YouTube-*) tab. Only preprocess_check is written
+# now and it's the only one required; preprocess_drive_link is written when
+# the tab still has that column and skipped when it doesn't -- the per-clip
+# links moved to the Pre-Processed-* rows, and YouTube-Sinhala has already
+# dropped the column while YouTube-Tamil still carries it. The rest of the
+# mapping is inherited from stage 0's defaults. Matching ignores case,
+# spacing, and punctuation.
 columns:
   preprocess_check: "preprocess_check"
   preprocess_drive_link: "preprocess_drive_link"
@@ -70,9 +79,104 @@ skip_existing_uploads: true
 # --no-sheet-update) to publish to Drive while leaving the sheet alone.
 update_sheet: true
 
-# What gets written into preprocess_check. `true` lands as a real boolean
-# in a checkbox cell; use a string here if that column is a dropdown.
-done_value: true
+# What gets written into preprocess_check. The column is free text holding
+# "Pending" until a video is done, so this is the string "Yes" rather than
+# a boolean; `true` would be right for a checkbox column.
+done_value: "Yes"
+
+# -- per-clip rows -----------------------------------------------------
+#
+# Append one row per clip to the language's Pre-Processed tab. Turn off to
+# publish to Drive and tick the source row without touching those tabs.
+update_clip_sheet: true
+
+# Language (as stage 0 stamped it) -> the tab its clip rows go to. Matched
+# leniently, so a `sinhala` key finds the `Sinhala` stage 0 wrote. A
+# language missing here still publishes and still gets ticked -- it just
+# logs that no clip rows were written, since withholding a finished upload
+# over a config gap helps nobody.
+clip_sheet_tabs:
+  Sinhala: "Pre-Processed-Sinhala"
+  Tamil: "Pre-Processed-Tamil"
+
+# Logical field -> its header in the Pre-Processed-* tabs. A field with no
+# column there is skipped: adding columns to the corpus sheet is a human
+# decision, not something this stage does on the fly.
+clip_columns:
+  source_id: "source_id"
+  source_url: "source_url"
+  language: "language"
+  title: "title"
+  genre: "genre"
+  speaking_style: "speaking_style"
+  speaker_count: "speaker_count"
+  speaker_gender: "speaker_gender"
+  acoustic_condition: "acoustic_condition"
+  language_formality: "language_formality"
+  accent_or_region: "accent_or_region"
+  code_switching: "code_switching"
+  duration_minutes: "duration_minutes"
+  uploaded_date: "uploaded_date"
+  name_in_drive: "name_in_drive"
+  size: "size"
+  stored_date: "stored_date"
+
+# Copied verbatim off the video's YouTube-* row. These describe the
+# *source*, so they stay true of every clip cut from it -- and the
+# pipeline has no way to measure them anyway. source_id is inherited on
+# purpose: every clip keeps its video's id, which is what makes "all clips
+# from this row" a lookup. Clip rows are told apart by clip_row_key below.
+clip_inherited_columns:
+  - source_id
+  - language
+  - title
+  - genre
+  - speaking_style
+  - speaker_count
+  - speaker_gender
+  - acoustic_condition
+  - language_formality
+  - accent_or_region
+  - code_switching
+  - uploaded_date
+
+# Measured for this clip by the run, overriding anything inherited under
+# the same name. code_switching appears in both lists deliberately: a clip
+# stage 6 tagged gets its own answer, one it didn't keeps the source row's.
+# Drop a name from this list to inherit that column instead.
+clip_derived_columns:
+  - source_url          # the clip's own Drive file link
+  - name_in_drive       # the clip filename
+  - duration_minutes    # stage 4's duration_s / 60
+  - size                # the clip file's size in bytes
+  - stored_date         # when this run published it
+  - code_switching      # stage 6's matrix + embedded languages
+
+# The column that tells two clip rows apart, and so decides what a rerun
+# treats as already written. The clip filename is unique per video by
+# construction, which is what lets a resumed run append only the rows that
+# didn't make it the first time.
+clip_row_key: "name_in_drive"
+
+# VoxLingua107 codes -> the spelling the sheet's code_switching column
+# uses, so stage 6's ("si", ["en"]) becomes "sinhala-english". An unmapped
+# code is written through as itself rather than dropped.
+language_code_names:
+  si: "sinhala"
+  ta: "tamil"
+  en: "english"
+  hi: "hindi"
+  ml: "malayalam"
+  kn: "kannada"
+  te: "telugu"
+  ur: "urdu"
+  ar: "arabic"
+
+# strftime pattern for a clip row's stored_date. Written with
+# USER_ENTERED, so Sheets parses it back into a real date and the column
+# keeps whatever format it already has. Set to null to leave the cell
+# blank. One timestamp is used for the whole run.
+clip_stored_date_format: "%Y-%m-%d %H:%M:%S"
 
 # Try IPv4 addresses before IPv6 when connecting to Google. Harmless on a
 # healthy network; essential on one that advertises IPv6 but can't route it
