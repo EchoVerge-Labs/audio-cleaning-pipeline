@@ -6,6 +6,14 @@ This is a TAGGING step, not a filter -- every clip is kept, annotated with
 roughly 1-5). Downstream training decides whether/how to use it (a hard
 filter, quality-weighted sampling, etc.) -- see CLAUDE.md.
 
+DNSMOS P.835 scores four things in one pass and the other three are
+recorded too, as `dnsmos_sig` / `dnsmos_bak` / `dnsmos_p808`. `bak` earns
+its keep: it rates how clean the *background* behind the speech is, which
+is the only measurement in this pipeline that corresponds to the sheet's
+`acoustic_condition` column. Stage 10 renders it; this stage just records
+the number, so the studio-clean/noisy thresholds can be re-tuned without
+re-running the model.
+
 Only technical failures (missing file, a scoring crash) cause a drop.
 """
 
@@ -86,19 +94,32 @@ def process(
                 continue
 
             try:
-                score = quality_backend.score(src, int(record.get("sample_rate", 16000)))
+                scores = quality_backend.score(src, int(record.get("sample_rate", 16000)))
             except Exception as exc:
                 log_dropped(str(src), "scoring_failed")
                 logger.warning("quality scoring failed for %s: %s", src, exc)
                 continue
 
             out_record = dict(record)
-            out_record["quality_score"] = round(float(score), 4)
+            # `quality_score` stays the overall MOS, unchanged -- it's the
+            # field CLAUDE.md's per-clip schema names and everything
+            # downstream already reads. The other three are recorded
+            # alongside it rather than discarded; `dnsmos_bak` is what
+            # stage 10 turns into `acoustic_condition`.
+            out_record["quality_score"] = round(float(scores["ovrl"]), 4)
+            for name in ("sig", "bak", "p808"):
+                if name in scores:
+                    out_record[f"dnsmos_{name}"] = round(float(scores[name]), 4)
             manifest_f.write(json.dumps(out_record) + "\n")
             passed += 1
 
             if dry_run:
-                logger.info("[dry-run] would keep %s (quality_score=%.2f)", src, score)
+                logger.info(
+                    "[dry-run] would keep %s (quality_score=%.2f, bak=%s)",
+                    src,
+                    out_record["quality_score"],
+                    out_record.get("dnsmos_bak", "n/a"),
+                )
 
     logger.info("%s: %d passed, %d dropped, %d total", STAGE_NAME, passed, dropped, len(records))
     return {"passed": passed, "dropped": dropped, "total": passed + dropped}

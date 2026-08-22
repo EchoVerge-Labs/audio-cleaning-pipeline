@@ -62,6 +62,7 @@ from src.integrations.drive_store import (
 from src.stage10_publish.clip_rows import (
     DEFAULT_CLIP_COLUMNS,
     DEFAULT_CLIP_DERIVED,
+    DEFAULT_CLIP_FALLBACK,
     DEFAULT_CLIP_INHERITED,
     DEFAULT_CLIP_ROW_KEY,
     DEFAULT_LANGUAGE_CODE_NAMES,
@@ -132,6 +133,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "clip_columns": dict(DEFAULT_CLIP_COLUMNS),
     "clip_inherited_columns": list(DEFAULT_CLIP_INHERITED),
     "clip_derived_columns": list(DEFAULT_CLIP_DERIVED),
+    "clip_fallback_columns": list(DEFAULT_CLIP_FALLBACK),
     "clip_row_key": DEFAULT_CLIP_ROW_KEY,
     "language_code_names": dict(DEFAULT_LANGUAGE_CODE_NAMES),
     # strftime pattern for the clip row's `stored_date`. USER_ENTERED

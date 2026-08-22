@@ -10,8 +10,22 @@ real speech/music/noise classifier that catches those before language ID
 A clip is dropped if the fraction of its duration classified as speech
 falls below `min_speech_ratio`; everything else is kept as-is (no audio is
 read into memory or rewritten -- inaSpeechSegmenter decodes each clip
-itself, and this stage only filters/annotates the manifest with the
-measured `speech_ratio`).
+itself, and this stage only filters/annotates the manifest).
+
+The span labels carry more than the drop decision needs, and the rest is
+recorded rather than thrown away:
+
+- `music_ratio` / `noise_ratio` alongside `speech_ratio`, because "kept,
+  but a seventh of it is background music" is a real property of a clip
+  and stage 10 renders it as `acoustic_condition`;
+- with `detect_gender` on, inaSpeechSegmenter splits speech into `male`
+  and `female` spans instead of one `speech` label, so the per-clip
+  speaking time of each is free here and nowhere else in the pipeline.
+  Stage 10 renders that as `speaker_gender`.
+
+Both are measurements, not labels: this stage records seconds and ratios,
+and the sheet's vocabulary ("both", "background_music") is applied once,
+at stage 10, where re-tuning a threshold costs nothing.
 """
 
 from __future__ import annotations
@@ -39,6 +53,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "vad_engine": "smn",
     "detect_gender": False,
 }
+
+# Span labels that mean "a person speaking, of this gender". Only produced
+# when detect_gender is on; with it off every speech span is just "speech"
+# and the gender fields are left off the record entirely (absent, not
+# zero -- a 0.0 would read as "nobody spoke" rather than "not measured").
+_GENDER_LABELS = {"male": "male_speech_s", "female": "female_speech_s"}
 
 STAGE_NAME = "stage5_speech_music"
 
@@ -74,6 +94,32 @@ def classify_speech_ratio(spans: List[Tuple[str, float, float]]) -> Tuple[float,
 
     speech_s = sum(d for label, d in durations.items() if label in SPEECH_LABELS)
     return speech_s / total, durations
+
+
+def label_ratios(durations: Dict[str, float], labels: Dict[str, str]) -> Dict[str, float]:
+    """`{label: seconds}` -> `{output_key: fraction of analyzed duration}`.
+
+    Same denominator as `classify_speech_ratio`, so speech/music/noise
+    ratios sum to 1 (minus no-energy) and can be compared to each other.
+    A label the segmenter never emitted is reported as 0.0, which is the
+    honest answer: it was looked for and wasn't there.
+    """
+    total = sum(durations.values())
+    if total <= 0:
+        return {}
+    return {key: round(durations.get(label, 0.0) / total, 4) for label, key in labels.items()}
+
+
+def gender_durations(durations: Dict[str, float]) -> Dict[str, float]:
+    """Seconds of male and female speech, or `{}` if gender wasn't detected.
+
+    Absent rather than zeroed when `detect_gender` is off, so stage 10 can
+    tell "this run didn't measure gender" (inherit the source row's value)
+    from "this clip has no female speech in it" (a real measurement).
+    """
+    if not any(label in durations for label in _GENDER_LABELS):
+        return {}
+    return {key: round(durations.get(label, 0.0), 3) for label, key in _GENDER_LABELS.items()}
 
 
 def _dominant_non_speech_reason(durations: Dict[str, float]) -> str:
@@ -152,6 +198,8 @@ def process(
 
             out_record = dict(record)
             out_record["speech_ratio"] = round(speech_ratio, 4)
+            out_record.update(label_ratios(durations, {"music": "music_ratio", "noise": "noise_ratio"}))
+            out_record.update(gender_durations(durations))
             manifest_f.write(json.dumps(out_record) + "\n")
             passed += 1
 

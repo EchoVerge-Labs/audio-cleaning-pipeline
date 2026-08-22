@@ -10,7 +10,12 @@ from typing import Dict, List, Tuple
 
 import pytest
 
-from src.stage7_speaker_diarization.speaker_diarization import DEFAULT_CONFIG, has_overlap, process
+from src.stage7_speaker_diarization.speaker_diarization import (
+    DEFAULT_CONFIG,
+    count_speakers,
+    has_overlap,
+    process,
+)
 
 
 class FakeDiarizationBackend:
@@ -181,3 +186,36 @@ class TestProcess:
 
         assert summary == {"passed": 1, "dropped": 0, "total": 1}
         assert Path(config["output_manifest_path"]).exists()
+
+
+class TestCountSpeakers:
+    def test_counts_distinct_labels_not_turns(self):
+        spans = [(0.0, 2.0, "SPEAKER_00"), (2.0, 4.0, "SPEAKER_01"), (4.0, 6.0, "SPEAKER_00")]
+        assert count_speakers(spans) == 2
+
+    def test_single_speaker(self):
+        assert count_speakers([(0.0, 5.0, "SPEAKER_00")]) == 1
+
+    def test_no_spans_is_zero(self):
+        # A diarization that heard nobody; stage 10 reads 0 as "not
+        # measured" and inherits the source row rather than guessing.
+        assert count_speakers([]) == 0
+
+
+class TestProcessTagsSpeakerCount:
+    def test_speaker_count_lands_on_the_record(self, tmp_path):
+        clip = tmp_path / "clip_000.wav"
+        clip.write_bytes(b"fake")
+        manifest_path = tmp_path / "manifests" / "stage6_manifest.jsonl"
+        _write_manifest(manifest_path, [{"local_path": str(clip)}])
+        config = _config_for(tmp_path)
+        backend = FakeDiarizationBackend(
+            {str(clip): [(0.0, 2.0, "SPEAKER_00"), (2.0, 4.0, "SPEAKER_01"), (4.0, 6.0, "SPEAKER_00")]}
+        )
+
+        process(manifest_path, config, dry_run=False, diarization_backend=backend)
+
+        (entry,) = _read_jsonl(Path(config["output_manifest_path"]))
+        assert entry["speaker_count"] == 2
+        # Still a tag, never a filter -- same as overlap_flag.
+        assert entry["overlap_flag"] is False

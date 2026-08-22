@@ -33,6 +33,7 @@ HEADERS = [
     "speaking_style",
     "speaker_count",
     "speaker_gender",
+    "acoustic_condition",
     "code_switching",
     "uploaded_date",
     "name_in_drive",
@@ -49,6 +50,7 @@ SOURCE_ROW = [
     "spontaneous",
     "two",
     "male",
+    "studio_clean",
     "tamil-english",
     "46134",
     f"2024-01-02_A-nice-title_Some-Channel.mp3",
@@ -67,6 +69,7 @@ CLIP_HEADERS = [
     "speaking_style",
     "speaker_count",
     "speaker_gender",
+    "acoustic_condition",
     "code_switching",
     "duration_minutes",
     "uploaded_date",
@@ -97,7 +100,7 @@ def sheets():
             # The real tabs ship with a mostly-blank placeholder row; it's
             # here because its empty key must not be mistaken for a clip
             # that was already written.
-            "Pre-Processed-Tamil": [CLIP_HEADERS, ["", "", "Tamil", "", "news", "", "", "", "", "", "", "", "", ""]],
+            "Pre-Processed-Tamil": [CLIP_HEADERS, ["", "", "Tamil", "", "news"] + [""] * 10],
             "Pre-Processed-Sinhala": [CLIP_HEADERS],
         }
     )
@@ -394,9 +397,10 @@ def test_clip_row_carries_what_this_run_measured(tmp_path, drive, sheets):
     assert row["duration_minutes"] == 0.2  # 12s
     assert row["size"] == len(b"clip-audio")
     assert row["stored_date"]
-    # Stage 6 tagged this clip as plain Tamil, so its own answer wins over
-    # the source row's "tamil-english".
-    assert row["code_switching"] == "tamil"
+    # Stage 6 found no embedded language, so the clip's own answer -- a
+    # negative one, in the tab's own spelling -- wins over the source
+    # row's "tamil-english".
+    assert row["code_switching"] == "no_code_switching"
 
 
 def test_clip_keeps_the_source_row_tags_when_stage6_did_not_run(tmp_path, drive, sheets):
@@ -490,3 +494,45 @@ def test_update_clip_sheet_off_leaves_the_pre_processed_tab_alone(tmp_path, driv
     assert summary["clip_rows_written"] == 0
     assert sheets.appends == []
     assert sheets.updates[0][2]["preprocess_check"] == DEFAULT_CONFIG["done_value"]
+
+
+def test_stage5_7_9_measurements_reach_the_clip_row(tmp_path, drive, sheets):
+    # A record shaped like one that came through the whole pipeline with
+    # stage 5's gender/music, stage 7's speaker count and stage 9's DNSMOS
+    # detail on it. None of this needs an LLM -- every value is already
+    # computed by a model the pipeline runs anyway.
+    manifest = _write_manifest(
+        tmp_path,
+        [
+            _clip(
+                tmp_path,
+                "abc_000.wav",
+                male_speech_s=1.0,
+                female_speech_s=9.0,
+                music_ratio=0.01,
+                speaker_count=3,
+                dnsmos_bak=4.3,
+            )
+        ],
+    )
+    config = _config(tmp_path)
+
+    process(manifest, config, drive_store=drive, sheets_client=sheets)
+
+    (row,) = _clip_rows(sheets)
+    assert row["speaker_gender"] == "female"
+    assert row["speaker_count"] == "multiple"
+    assert row["acoustic_condition"] == "studio_clean"
+
+
+def test_a_run_without_those_stages_inherits_instead_of_blanking(tmp_path, drive, sheets):
+    manifest = _write_manifest(tmp_path, [_clip(tmp_path, "abc_000.wav")])
+    config = _config(tmp_path)
+
+    process(manifest, config, drive_store=drive, sheets_client=sheets)
+
+    (row,) = _clip_rows(sheets)
+    # The source row's answers survive -- never overwritten with a blank.
+    assert row["speaker_count"] == "two"
+    assert row["speaker_gender"] == "male"
+    assert row["speaking_style"] == "spontaneous"

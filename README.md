@@ -73,8 +73,29 @@ schema:
 | `source_url` | The **clip's** own Drive file link |
 | `name_in_drive` | The clip filename — also the key that stops a rerun duplicating rows |
 | `duration_minutes`, `size` | Measured on the clip |
-| `code_switching` | Stage 6's `matrix_language` + `embedded_languages`, rendered as `sinhala-english`. Falls back to the source row's value when stage 6 didn't tag the clip. |
+| `code_switching` | Stage 6's `matrix_language` + `embedded_languages`, as `sinhala-english`, or `no_code_switching` |
+| `speaker_gender` | Stage 5's `male`/`female` speaking seconds (`detect_gender`), as `male` / `female` / `both` |
+| `speaker_count` | Stage 7's distinct diarized speakers, as `single` / `two` / `multiple` |
+| `acoustic_condition` | Stage 9's `dnsmos_bak` background-quality MOS, plus stage 5's `music_ratio` |
 | `stored_date` | When the run published it |
+
+The last four are *rendered*, not measured, at stage 10: stages 5-9 record
+numbers (seconds, ratios, a MOS) and the sheet's wording is applied once,
+here. So re-tuning where `studio_clean` ends and `low_background_noise`
+begins is a config edit plus a stage 10 rerun — never a re-run of DNSMOS
+over the corpus. Each one falls back to the source row's value when the
+stage that measures it didn't run, so nothing is ever overwritten with a
+blank.
+
+`source_id` is a third case: inherited from the source row, but filled
+from the pipeline's own `source_video_id` when that cell is blank — which
+it is on ~80% of rows, and without it a clip row has no join key back to
+its video. A real `source_id` on the sheet always wins.
+
+Two columns no model in the pipeline can fill — `speaking_style` and
+`language_formality` are lexical-semantic judgements — and
+`accent_or_region` needs dialect ID, which VoxLingua107 (language ID)
+doesn't do. Those stay inherited from the source row.
 
 Which columns are inherited and which are derived is config
 (`clip_inherited_columns` / `clip_derived_columns` in

@@ -199,9 +199,9 @@ def test_one_sheet_row_travels_all_the_way_to_a_published_drive_folder(tmp_path,
     assert clip_row.get("name_in_drive") == Path(clip["local_path"]).name
     # A 1s clip, in minutes, at the 4-decimal resolution stage 10 writes.
     assert float(clip_row.get("duration_minutes")) == pytest.approx(1 / 60, abs=1e-4)
-    # Stage 6 tagged it Tamil with English mixed in -- rendered in the
+    # Stage 6 tagged it Tamil with nothing embedded -- rendered in the
     # sheet's own spelling, and tagged, never a reason to drop the clip.
-    assert clip_row.get("code_switching") == "tamil"
+    assert clip_row.get("code_switching") == "no_code_switching"
     uploaded_clip = next(
         item for item in drive.list_children(published["drive_folder_id"]) if item.name.endswith(".wav")
     )

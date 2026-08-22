@@ -56,6 +56,22 @@ def _read_manifest(manifest_path: Path) -> List[Dict[str, Any]]:
     return records
 
 
+def count_speakers(spans: List[Tuple[float, float, str]]) -> int:
+    """How many distinct speakers the diarizer heard in this clip.
+
+    Free: the backend already labels every turn with a speaker, and
+    `has_overlap` already reads those labels -- counting the distinct ones
+    costs nothing extra and is the only place in the pipeline that knows
+    it. Stage 10 renders it into the sheet's wording ("single"/"two"/
+    "multiple").
+
+    Treat it as a tag, not a measurement to trust blindly: diarizers tend
+    to miss a speaker who only interjects briefly, so a 15s clip of a
+    two-person interview can legitimately come back as 1.
+    """
+    return len({speaker for _, _, speaker in spans})
+
+
 def has_overlap(spans: List[Tuple[float, float, str]], min_overlap_duration_s: float = 0.0) -> bool:
     """True if any two *different* speakers' spans overlap in time by at
     least `min_overlap_duration_s`. Same-speaker spans (e.g. adjoining
@@ -130,11 +146,17 @@ def process(
 
             out_record = dict(record)
             out_record["overlap_flag"] = overlap_flag
+            out_record["speaker_count"] = count_speakers(spans)
             manifest_f.write(json.dumps(out_record) + "\n")
             passed += 1
 
             if dry_run:
-                logger.info("[dry-run] would keep %s (overlap_flag=%s)", src, overlap_flag)
+                logger.info(
+                    "[dry-run] would keep %s (overlap_flag=%s, speaker_count=%d)",
+                    src,
+                    overlap_flag,
+                    out_record["speaker_count"],
+                )
 
     logger.info("%s: %d passed, %d dropped, %d total", STAGE_NAME, passed, dropped, len(records))
     return {"passed": passed, "dropped": dropped, "total": passed + dropped}

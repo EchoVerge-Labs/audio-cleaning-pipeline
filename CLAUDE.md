@@ -76,12 +76,26 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
   uploaded *and* has its row in `Pre-Processed-<Language>`. A half-
   published video must stay visibly pending.
 - A `Pre-Processed-*` row's fields are either **inherited** from the 
-  video's `YouTube-*` row (things describing the source that the pipeline 
-  can't measure — `speaking_style`, `speaker_gender`, `acoustic_condition`, 
-  …) or **derived** from the clip (`duration_minutes`, `size`, its own 
-  `source_url`, `code_switching` from stage 6). Which is which is config, 
-  not code: `clip_inherited_columns` / `clip_derived_columns`. Clips share 
-  their video's `source_id` and are told apart by `name_in_drive`.
+  video's `YouTube-*` row (source descriptions no model here can measure — 
+  `speaking_style`, `language_formality`, `accent_or_region`) or 
+  **derived** from the clip (`duration_minutes`, `size`, its own 
+  `source_url`, plus `code_switching`/`speaker_gender`/`speaker_count`/
+  `acoustic_condition` from stages 5-9). Which is which is config, not 
+  code: `clip_inherited_columns` / `clip_derived_columns`. Clips share 
+  their video's `source_id` and are told apart by `name_in_drive` — and 
+  because `source_id` is blank on ~80% of the source rows, 
+  `clip_fallback_columns` fills it from the pipeline's `source_video_id` 
+  when, and only when, the sheet left it empty.
+- Stages **measure**, stage 10 **renders**. A stage records numbers 
+  (`male_speech_s`, `music_ratio`, `dnsmos_bak`, `speaker_count`); the 
+  sheet's vocabulary (`both`, `studio_clean`, `multiple`) is applied only 
+  in `clip_rows.py`. Keep it that way — a mislabelled threshold must cost 
+  a stage 10 rerun, never a re-run of DNSMOS or diarization over the corpus.
+- A derived field that its stage didn't measure renders **blank**, and a 
+  blank leaves the inherited value alone. Distinguish "not measured" from 
+  a measured negative: stage 5 omits the gender fields entirely when 
+  `detect_gender` is off rather than writing 0.0, because a 0.0 would read 
+  as "no female speech in this clip".
 - Stage 10 never adds a column or a tab to the spreadsheet. A logical 
   field with no column in the `Pre-Processed-*` tab is skipped, and a 
   missing tab is an error — same reasoning as genre folders in Drive.
