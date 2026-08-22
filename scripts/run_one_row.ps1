@@ -5,7 +5,12 @@
 .DESCRIPTION
     Stage 0 -> 2..9 -> stage 10, stopping at the first failure. This is the
     end-to-end test path: one sheet row in, one folder of clips in Drive out,
-    one row ticked.
+    one row per clip in Pre-Processed-<Language>, and that one source row
+    ticked.
+
+    Run scripts/verify_sheet.py first if the spreadsheet's columns have been
+    edited since the last run -- it's read-only and catches a renamed header
+    in seconds, rather than at the end of this script.
 
     Stops before publishing unless -Publish is given, because stage 10 is the
     only step that writes anywhere permanent (it uploads to Drive and edits
@@ -169,6 +174,17 @@ if (-not $Publish) {
 Invoke-Step "Stage 10 publish (LIVE -- uploads to Drive, edits the sheet)" @(
     "-m", "src.stage10_publish")
 
+$published = @(Get-Content "data/manifests/stage10_manifest.jsonl" | Where-Object { $_.Trim() } |
+    ForEach-Object { $_ | ConvertFrom-Json })
+
 Write-Host ""
-Write-Host "Done. The row is ticked and preprocess_drive_link points at the clips." -ForegroundColor Green
-Write-Host "Published folders are listed in data/manifests/stage10_manifest.jsonl" -ForegroundColor Green
+Write-Host "Done." -ForegroundColor Green
+foreach ($video in $published) {
+    Write-Host ("  {0} clip(s) uploaded, {1} row(s) written to {2}, source row ticked: {3}" -f `
+        $video.clips_uploaded, $video.clip_rows_added, $video.clip_sheet_tab, $video.sheet_updated) -ForegroundColor Green
+    Write-Host "  $($video.drive_folder_url)" -ForegroundColor DarkGray
+}
+Write-Host ""
+Write-Host "Check the clip rows in the Pre-Processed tab, then re-run this exact" -ForegroundColor Yellow
+Write-Host "command to confirm it resumes rather than duplicating: the second run" -ForegroundColor Yellow
+Write-Host "should upload 0 clips and write 0 clip rows." -ForegroundColor Yellow

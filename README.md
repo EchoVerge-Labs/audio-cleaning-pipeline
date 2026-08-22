@@ -199,8 +199,13 @@ Before turning the sheet-driven loop loose on a whole tab, run it against
 a single row. Every step below is scoped so a mistake costs one video.
 
 ```bash
-# 1. Preflight: validate the pending rows without downloading or writing
-#    anything. Reports any row whose language/genre/source_url won't resolve.
+# 0. Preflight the spreadsheet itself: does every column the configs
+#    expect still exist, on all four tabs? Read-only, a few seconds.
+poetry run python scripts/verify_sheet.py
+
+# 1. Preflight the rows: validate the pending ones without downloading or
+#    writing anything. Reports any row whose language/genre/source_url
+#    won't resolve.
 poetry run python -m src.stage0_sheet_intake --limit 1 --dry-run
 
 # 2. Download exactly one row's raw audio.
