@@ -12,6 +12,7 @@ from src.integrations.sheets_client import SheetsError
 from src.stage0_sheet_intake.sheet_intake import (
     DEFAULT_CONFIG,
     RowError,
+    count_pending_rows,
     parse_row_selector,
     process,
     resolve_language,
@@ -302,3 +303,25 @@ def test_folder_name_falls_back_to_the_drive_filename_when_the_row_has_none(tmp_
     # Drive filename, not the hex source_video_id.
     assert record["raw_stem"] == "2024-01-02_A-nice-title_Some-Channel"
     assert record["raw_stem"] != record["source_video_id"]
+
+
+def test_count_pending_rows_counts_unticked_rows_without_downloading():
+    """What the Dagster drain sensor asks the sheet each tick.
+
+    The sheet is the work queue, so "is there anything left" has to mean
+    exactly what process() means by it -- hence one shared definition.
+    """
+    sheets = FakeSheetsClient(
+        {
+            "YouTube-Tamil": [
+                ["source_url", "language", "genre", "name_in_drive", "preprocess_check"],
+                ["https://drive.google.com/file/d/a/view", "Tamil", "news", "a.mp3", ""],
+                ["https://drive.google.com/file/d/b/view", "Tamil", "news", "b.mp3", "Pending"],
+                ["https://drive.google.com/file/d/c/view", "Tamil", "news", "c.mp3", "Yes"],
+            ]
+        }
+    )
+    config = {**DEFAULT_CONFIG, "spreadsheet_id": "sheet-id", "sheet_tabs": ["YouTube-Tamil"]}
+
+    # Blank and "Pending" both mean pending; only "Yes" is done.
+    assert count_pending_rows(config, sheets_client=sheets) == 2

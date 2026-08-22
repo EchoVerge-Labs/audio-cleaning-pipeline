@@ -298,14 +298,72 @@ alternative front doors into stage 2, there are two jobs rather than one
 
 | Job | Runs |
 |-----|------|
-| `sheet_pipeline_job` | 0 → 2…9 → 10, the full sheet-driven loop |
-| `drive_folder_pipeline_job` | 1 → 2…9, the Drive-folder path, no publish |
+| `sheet_pipeline_job` | 0 → 2…9 → 10 → cleanup, the full sheet-driven loop |
+| `drive_folder_pipeline_job` | 1 → 2…9, the Drive-folder path, no publish, no cleanup |
 
 To run headlessly instead:
 
 ```bash
 poetry run dagster job execute -m src.orchestration.definitions -j sheet_pipeline_job
 ```
+
+#### Working through the whole sheet
+
+**One run is one batch, not the whole backlog.** `stage0_sheet_intake`
+takes the next `batch_size` pending rows (default 25) and the run cleans
+and publishes exactly those. Set it in the launchpad:
+
+```yaml
+ops:
+  stage0_sheet_intake:
+    config:
+      batch_size: 25
+```
+
+Draining the backlog is then just running that job over and over, which
+`drain_sheet_sensor` does: while rows are pending and no batch is in
+flight, it launches the next one. It ships **stopped** — start it from the
+UI's *Automation* tab when you actually want the machine grinding away
+unattended.
+
+This works because **the sheet is the queue**. Stage 10 ticks
+`preprocess_check` only once a video's clips are safely in Drive, so the
+next batch naturally resumes where the last one stopped, and a batch that
+dies halfway leaves its rows unticked to be retried. There's no separate
+progress state that can drift out of sync with the sheet — and unticking a
+row by hand is all it takes to have it reprocessed.
+
+Exactly one batch runs at a time, enforced twice: the sensor won't launch
+while a run is active, and `dagster.yaml` caps `max_concurrent_runs` at 1.
+Two batches would overwrite each other's `configs/*.yaml` manifest paths
+and load two copies of TensorFlow, pyannote and SpeechBrain onto one
+machine.
+
+`cleanup_published_batch` deletes the local audio of every video stage 10
+confirmed uploaded — raw download, normalized copy, and clips. It is
+**off by default**, because those clips are what CLAUDE.md's manual
+spot-check reviews. Turn it on only once you've accepted the loop runs
+unattended:
+
+```yaml
+ops:
+  cleanup_published_batch:
+    config:
+      enabled: true
+```
+
+Without it a long drain stops on a full disk long before it stops on an
+empty sheet: 2,000 hours of source audio is roughly a quarter-terabyte,
+held three times over.
+
+#### What this costs
+
+Measured on one real 5.1-minute video, end to end: **395 s, about 1.3×
+realtime**, of which stage 7 (diarization) was 181 s and the Drive upload
+114 s. Model loading is a fixed cost per batch, so bigger batches amortize
+it — but the backlog is ~2,000 hours of audio, so plan on **weeks of
+continuous compute on one CPU box**, not hours. A GPU changes that
+picture; nothing about the orchestration does.
 
 ### Running a stage directly
 

@@ -22,16 +22,45 @@ Each asset re-derives its input path from the *upstream* stage's own
 config rather than hardcoding a path, so editing a config's output
 location doesn't silently desync the graph -- same principle
 build_stage_configs() in app/pipeline_runner.py follows for the frontend.
+
+Running the whole sheet
+-----------------------
+One Dagster run is one **batch**, not one video and not the whole sheet.
+`stage0_sheet_intake` takes the first `batch_size` pending rows and no
+more, and the run cleans and publishes exactly those.
+
+Draining the backlog is then a matter of running the job repeatedly, which
+`drain_sheet_sensor` (see definitions.py) does. That works because **the
+sheet is the queue**: stage 10 ticks `preprocess_check` only after a
+video's clips are safely in Drive, so the next batch naturally picks up
+where the last one stopped, and a batch that dies halfway leaves its rows
+unticked to be retried rather than half-recorded as done. No partition
+bookkeeping, and no state that can disagree with the sheet.
+
+Batch size is a trade-off, not a preference: every ML stage reloads its
+model per run (TensorFlow, SpeechBrain, pyannote, ONNX -- together a
+minute or two), so tiny batches spend most of their time loading models,
+while huge batches hold more raw audio on disk at once and lose more work
+when one dies. A few dozen rows is the useful range.
 """
 
 # No `from __future__ import annotations` here: dagster's op-context
 # validation inspects the `context` parameter's real annotation object and
 # rejects a stringified (PEP 563 postponed) one, even when it's the
 # correct class.
+import json
+import shutil
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict, List, Optional, Set
 
-from dagster import AssetExecutionContext, MaterializeResult, MetadataValue, asset
+from dagster import (
+    AssetExecutionContext,
+    Config,
+    MaterializeResult,
+    MetadataValue,
+    RetryPolicy,
+    asset,
+)
 
 from src.stage0_sheet_intake.sheet_intake import load_config as load_stage0_config
 from src.stage0_sheet_intake.sheet_intake import process as run_stage0
@@ -59,20 +88,74 @@ from src.stage10_publish.publish import process as run_stage10
 CONFIG_DIR = Path("configs")
 GROUP_NAME = "audio_cleaning_pipeline"
 
+# Stages that reach the network (Drive, Google Sheets, model downloads) or
+# load a large model, both of which fail transiently in ways a retry
+# genuinely fixes. Deliberately not applied to the pure-CPU stages: there,
+# a failure is a bug or a bad file, and retrying just hides it.
+NETWORK_RETRY = RetryPolicy(max_retries=3, delay=30)
+
+
+class BatchConfig(Config):
+    """How many pending sheet rows one Dagster run takes.
+
+    None means "every pending row", which is almost never what you want
+    against a live sheet -- the backlog is thousands of rows and hundreds
+    of gigabytes of intermediate audio. Set it in the launchpad, or leave
+    the default and let the sensor run batch after batch.
+    """
+
+    batch_size: Optional[int] = 25
+
+
+class CleanupConfig(Config):
+    """Whether to delete a published batch's local audio after stage 10.
+
+    Off by default, for two reasons. The obvious one is that deleting
+    audio is irreversible. The subtler one is that CLAUDE.md puts a
+    **manual spot-check** before promotion -- roughly 20 clips per source,
+    reviewed by a person -- and the local clips are what you review. Turn
+    this on only once you've decided the loop runs unattended, and know
+    that you're trading the spot-check for disk space.
+
+    Only files belonging to groups stage 10 actually published are
+    removed; anything it dropped is left alone, since that work would
+    otherwise have to be redone.
+    """
+
+    enabled: bool = False
+
 
 def _result(context: AssetExecutionContext, stage_key: str, summary: Dict[str, int]) -> MaterializeResult:
     context.log.info(f"{stage_key} summary: {summary}")
     return MaterializeResult(metadata={k: MetadataValue.int(v) for k, v in summary.items()})
 
 
-@asset(group_name=GROUP_NAME, description="Sheet intake: download the raw audio for every tracking-sheet row whose preprocess_check is unset, stamping each one's language and genre onto the manifest.")
-def stage0_sheet_intake(context: AssetExecutionContext) -> MaterializeResult:
-    config = load_stage0_config(CONFIG_DIR / "stage0.yaml")
-    summary = run_stage0(config)
+@asset(
+    group_name=GROUP_NAME,
+    retry_policy=NETWORK_RETRY,
+    description=(
+        "Sheet intake: download the raw audio for the next `batch_size` tracking-sheet rows whose "
+        "preprocess_check is unset, stamping each one's language and genre onto the manifest."
+    ),
+)
+def stage0_sheet_intake(context: AssetExecutionContext, config: BatchConfig) -> MaterializeResult:
+    """Take one batch off the front of the queue.
+
+    `batch_size` overrides `max_rows` from configs/stage0.yaml, so the same
+    config file serves a one-row CLI test and a 25-row Dagster batch
+    without either having to edit it. Rows are only ever *taken* here --
+    they're marked done by stage 10, at the far end of the run.
+    """
+    stage0_config = load_stage0_config(CONFIG_DIR / "stage0.yaml")
+    if config.batch_size is not None:
+        stage0_config["max_rows"] = config.batch_size
+    context.log.info(f"stage0 taking up to {stage0_config['max_rows']} pending row(s)")
+
+    summary = run_stage0(stage0_config)
     return _result(context, "stage0", summary)
 
 
-@asset(group_name=GROUP_NAME, description="Video-level dedup: collapse reuploads via id/title/channel hash before any per-file audio processing.")
+@asset(group_name=GROUP_NAME, retry_policy=NETWORK_RETRY, description="Video-level dedup: collapse reuploads via id/title/channel hash before any per-file audio processing.")
 def stage1_video_dedup(context: AssetExecutionContext) -> MaterializeResult:
     config = load_stage1_config(CONFIG_DIR / "stage1.yaml")
     summary = run_stage1(config)
@@ -180,10 +263,120 @@ def stage9_quality_tag(context: AssetExecutionContext) -> MaterializeResult:
     return _result(context, "stage9", summary)
 
 
-@asset(deps=[stage9_quality_tag], group_name=GROUP_NAME, description="Publish + sheet writeback: upload each video's clips to Pre Processed Data/<Language>/<Genre>/, then tick preprocess_check and write the folder link back to its sheet row. Only meaningful downstream of stage 0; run the manual spot-check first.")
+@asset(deps=[stage9_quality_tag], group_name=GROUP_NAME, retry_policy=NETWORK_RETRY, description="Publish + sheet writeback: upload each video's clips to Pre Processed Data/<Language>/<Genre>/, then tick preprocess_check and write the folder link back to its sheet row. Only meaningful downstream of stage 0; run the manual spot-check first.")
 def stage10_publish(context: AssetExecutionContext) -> MaterializeResult:
     stage9_config = load_stage9_config(CONFIG_DIR / "stage9.yaml")
     config = load_stage10_config(CONFIG_DIR / "stage10.yaml")
     input_manifest = Path(stage9_config["output_manifest_path"])
     summary = run_stage10(input_manifest, config)
     return _result(context, "stage10", summary)
+
+
+def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
+    if not Path(path).exists():
+        return []
+    with Path(path).open("r", encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def _published_video_ids(stage10_manifest: Path) -> Set[str]:
+    """Videos stage 10 got all the way into Drive.
+
+    Its manifest only gets a row per group that passed, so every row here
+    is a video whose clips are safely uploaded -- which is exactly the set
+    whose local audio is now redundant. A group stage 10 dropped is absent,
+    and its files survive.
+    """
+    return {str(r.get("source_video_id") or "") for r in _read_jsonl(stage10_manifest)} - {""}
+
+
+def _batch_files_to_remove(published: Set[str], stage0_manifest: Path, stage9_manifest: Path) -> List[Path]:
+    """Every local audio file belonging to a published video.
+
+    Three generations of the same audio: stage 0's raw download, stage 3's
+    normalized copy (each clip's `parent_local_path`), and stage 4's clips.
+    All three are reproducible from Drive and the sheet; the manifests and
+    dropped-logs are not, and are never touched.
+    """
+    paths: List[Path] = []
+    for record in _read_jsonl(stage0_manifest):
+        if str(record.get("source_video_id") or "") in published and record.get("local_path"):
+            paths.append(Path(record["local_path"]))
+
+    for record in _read_jsonl(stage9_manifest):
+        if str(record.get("source_video_id") or "") not in published:
+            continue
+        for key in ("local_path", "parent_local_path"):
+            if record.get(key):
+                paths.append(Path(record[key]))
+
+    # dict.fromkeys: de-duplicate (every clip names the same parent) while
+    # keeping a stable order for the log.
+    return list(dict.fromkeys(paths))
+
+
+@asset(
+    deps=[stage10_publish],
+    group_name=GROUP_NAME,
+    description=(
+        "Delete the local audio of every video stage 10 published, so a long drain doesn't fill the "
+        "disk. Off by default -- CLAUDE.md's manual spot-check reviews these very files."
+    ),
+)
+def cleanup_published_batch(context: AssetExecutionContext, config: CleanupConfig) -> MaterializeResult:
+    """Free the disk a published batch is still holding.
+
+    Two thousand hours of source audio becomes roughly a quarter-terabyte
+    three times over (raw download, normalized copy, clips), so an
+    unattended drain that never deletes anything stops on a full disk long
+    before it stops on an empty sheet.
+
+    Deletes only what stage 10 confirmed uploaded. Manifests and
+    dropped-logs stay: they're the audit trail, they're small, and unlike
+    the audio they can't be re-fetched.
+    """
+    if not config.enabled:
+        context.log.info(
+            "cleanup disabled -- local clips kept for the manual spot-check. "
+            "Set enabled: true once the loop runs unattended."
+        )
+        return MaterializeResult(metadata={"removed_files": MetadataValue.int(0), "enabled": MetadataValue.bool(False)})
+
+    stage0_config = load_stage0_config(CONFIG_DIR / "stage0.yaml")
+    stage9_config = load_stage9_config(CONFIG_DIR / "stage9.yaml")
+    stage10_config = load_stage10_config(CONFIG_DIR / "stage10.yaml")
+
+    published = _published_video_ids(Path(stage10_config["output_manifest_path"]))
+    if not published:
+        context.log.warning("stage 10 published nothing this batch -- leaving every local file alone")
+        return MaterializeResult(metadata={"removed_files": MetadataValue.int(0)})
+
+    removed = 0
+    freed_bytes = 0
+    for path in _batch_files_to_remove(
+        published, Path(stage0_config["manifest_path"]), Path(stage9_config["output_manifest_path"])
+    ):
+        try:
+            if path.is_file():
+                freed_bytes += path.stat().st_size
+                path.unlink()
+                removed += 1
+        except OSError as exc:
+            # A file already gone, or held open by something else, is not
+            # worth failing a batch that otherwise published cleanly.
+            context.log.warning(f"couldn't remove {path}: {exc}")
+
+    # The sidecars staged for upload are this stage's own scratch, and are
+    # regenerated per run rather than being anyone's audit trail.
+    sidecar_dir = Path(stage10_config["sidecar_dir"])
+    if sidecar_dir.is_dir():
+        shutil.rmtree(sidecar_dir, ignore_errors=True)
+
+    context.log.info(f"removed {removed} file(s), freeing {freed_bytes / 1e9:.2f} GB")
+    return MaterializeResult(
+        metadata={
+            "removed_files": MetadataValue.int(removed),
+            "freed_gb": MetadataValue.float(round(freed_bytes / 1e9, 3)),
+            "videos_published": MetadataValue.int(len(published)),
+        }
+    )

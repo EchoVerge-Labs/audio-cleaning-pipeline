@@ -41,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import streamlit as st
 
 from app.pipeline_runner import (
+    STAGE0_CONFIG_PATH,
     STAGE_BY_KEY,
     STAGES,
     PipelineError,
@@ -50,6 +51,7 @@ from app.pipeline_runner import (
     stage_rerun_ready,
     stages_for,
 )
+from src.stage0_sheet_intake.sheet_intake import load_config as load_stage0_config
 
 st.set_page_config(page_title="Audio Cleaning Pipeline", page_icon="🎧", layout="centered")
 
@@ -164,14 +166,24 @@ if input_kind == "sheet":
     st.caption(
         "Reads the spreadsheet configured in `configs/stage0.yaml`, takes every row whose "
         "**preprocess_check** is still unset, and after cleaning uploads each video's clips to "
-        "`Pre Processed Data/<Language>/<Genre>/` — then ticks **preprocess_check** and writes the "
-        "folder link into **preprocess_drive_link**."
+        "`Pre Processed Data/<Language>/<Genre>/` — then appends one row per clip to "
+        "**Pre-Processed-<Language>** and ticks **preprocess_check** on the source row."
     )
-    tabs_input = st.text_input(
-        "Tabs (comma-separated)",
-        placeholder="YouTube-Tamil, YouTube-Sinhala — leave blank for every tab",
+    # Options come from configs/stage0.yaml's sheet_tabs rather than being
+    # hardcoded here, so adding a language to the corpus is still a config
+    # change. Free text stays allowed (accept_new_options) for a one-off
+    # tab that isn't in the config yet.
+    configured_tabs = [str(t) for t in (load_stage0_config(STAGE0_CONFIG_PATH).get("sheet_tabs") or [])]
+    sheet_tabs = st.multiselect(
+        "Tabs to read",
+        options=configured_tabs,
+        default=configured_tabs,
+        help=(
+            "Which language's tab this run takes rows from. Clearing the box reads every tab in the "
+            "spreadsheet, which also means the ones that aren't tracking sheets."
+        ),
+        accept_new_options=True,
     )
-    sheet_tabs = [tab.strip() for tab in tabs_input.split(",") if tab.strip()]
     # Defaulting to 1 makes the safe thing the easy thing: a first run
     # against a live sheet processes one row and writes back one row, so a
     # misconfigured genre or language shows up on one video, not a hundred.

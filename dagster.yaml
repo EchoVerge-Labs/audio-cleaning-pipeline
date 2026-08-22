@@ -1,0 +1,40 @@
+# Dagster instance config, read from $DAGSTER_HOME.
+#
+# `dagster dev` from the repo root sets DAGSTER_HOME to the repo root if it
+# isn't already set, so this file is picked up automatically.
+#
+# It exists for one reason: this pipeline must run exactly one batch at a
+# time. Every stage reads and writes the manifest paths in configs/*.yaml,
+# which are shared, not per-run -- two concurrent batches would overwrite
+# each other's manifests mid-flight. They'd also load two copies of
+# TensorFlow, pyannote and SpeechBrain onto one machine, and take the same
+# rows off a queue whose "taken" marker (preprocess_check) isn't written
+# until stage 10, at the very end.
+#
+# drain_sheet_sensor already refuses to launch while a batch is running.
+# This is the backstop for everything else that can start a run: the
+# launchpad, a manual re-materialization, a CLI invocation.
+
+run_coordinator:
+  module: dagster._core.run_coordinator
+  class: QueuedRunCoordinator
+  config:
+    max_concurrent_runs: 1
+
+# Keep the local run/event storage inside the repo's gitignored data/
+# directory rather than scattering it at the root.
+storage:
+  sqlite:
+    base_dir: "data/dagster"
+
+compute_logs:
+  module: dagster._core.storage.local_compute_log_manager
+  class: LocalComputeLogManager
+  config:
+    base_dir: "data/dagster/compute_logs"
+
+local_artifact_storage:
+  module: dagster.core.storage.root
+  class: LocalArtifactStorage
+  config:
+    base_dir: "data/dagster/artifacts"

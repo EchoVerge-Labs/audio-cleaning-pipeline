@@ -331,6 +331,28 @@ def _pending_rows(
     return pending
 
 
+def count_pending_rows(config: Dict[str, Any], sheets_client: Optional[SheetsClient] = None) -> int:
+    """How many rows are still waiting to be processed, right now.
+
+    A cheap "is there work left" probe -- it reads the tabs and applies the
+    same pending test `process()` does, but downloads nothing. Exists for
+    the Dagster sensor that drains the sheet batch by batch: the sheet is
+    the work queue (stage 10 ticks a row when its clips are published), so
+    "should another batch run" is answered by counting unticked rows.
+
+    Lives here rather than in the orchestration package so there's exactly
+    one definition of what "pending" means.
+    """
+    if sheets_client is None:
+        sheets_client = GoogleSheetsClient(
+            spreadsheet_id=config["spreadsheet_id"],
+            credentials_path=Path(config["credentials_path"]),
+            token_path=Path(config["token_path"]),
+            scopes=config["scopes"],
+        )
+    return len(_pending_rows(sheets_client, _select_tabs(sheets_client, config), config))
+
+
 def process(
     config: Dict[str, Any],
     dry_run: bool = False,
