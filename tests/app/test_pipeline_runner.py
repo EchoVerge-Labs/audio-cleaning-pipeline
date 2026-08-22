@@ -68,6 +68,8 @@ class TestBuildStageConfigs:
         assert configs["stage5"]["manifest_path"] == configs["stage4"]["output_manifest_path"]
         assert configs["stage6"]["manifest_path"] == configs["stage5"]["output_manifest_path"]
         assert configs["stage7"]["manifest_path"] == configs["stage6"]["output_manifest_path"]
+        assert configs["stage8"]["manifest_path"] == configs["stage7"]["output_manifest_path"]
+        assert configs["stage9"]["manifest_path"] == configs["stage8"]["output_manifest_path"]
 
     def test_thresholds_from_yaml_are_preserved(self, tmp_path):
         configs = build_stage_configs(tmp_path / "run")
@@ -77,6 +79,7 @@ class TestBuildStageConfigs:
         assert configs["stage5"]["min_speech_ratio"] == 0.5
         assert configs["stage6"]["min_confidence"] == 0.5
         assert configs["stage7"]["min_overlap_duration_s"] == 0.3
+        assert configs["stage8"]["similarity_threshold"] == 0.95
 
 
 class TestRunPipeline:
@@ -111,6 +114,14 @@ class TestRunPipeline:
             calls.append(("stage7", str(manifest_path), dry_run))
             return {"passed": 3, "dropped": 0, "total": 3}
 
+        def fake_stage8(manifest_path, config, dry_run=False):
+            calls.append(("stage8", str(manifest_path), dry_run))
+            return {"passed": 3, "dropped": 0, "total": 3}
+
+        def fake_stage9(manifest_path, config, dry_run=False):
+            calls.append(("stage9", str(manifest_path), dry_run))
+            return {"passed": 3, "dropped": 0, "total": 3}
+
         monkeypatch.setattr(pipeline_runner, "run_stage1", fake_stage1)
         monkeypatch.setattr(pipeline_runner, "run_stage2", fake_stage2)
         monkeypatch.setattr(pipeline_runner, "run_stage3", fake_stage3)
@@ -118,6 +129,8 @@ class TestRunPipeline:
         monkeypatch.setattr(pipeline_runner, "run_stage5", fake_stage5)
         monkeypatch.setattr(pipeline_runner, "run_stage6", fake_stage6)
         monkeypatch.setattr(pipeline_runner, "run_stage7", fake_stage7)
+        monkeypatch.setattr(pipeline_runner, "run_stage8", fake_stage8)
+        monkeypatch.setattr(pipeline_runner, "run_stage9", fake_stage9)
 
         started, done, skipped = [], [], []
         results = run_pipeline(
@@ -129,14 +142,17 @@ class TestRunPipeline:
             on_stage_skipped=lambda key, reason: skipped.append((key, reason)),
         )
 
-        assert started == ["stage1", "stage2", "stage3", "stage4", "stage5", "stage6", "stage7"]
+        expected_order = ["stage1", "stage2", "stage3", "stage4", "stage5", "stage6", "stage7", "stage8", "stage9"]
+        assert started == expected_order
         assert skipped == []
-        assert [key for key, _ in done] == ["stage1", "stage2", "stage3", "stage4", "stage5", "stage6", "stage7"]
+        assert [key for key, _ in done] == expected_order
         assert results["stage1"]["passed"] == 2
         assert results["stage4"]["passed"] == 5
         assert results["stage5"]["passed"] == 4
         assert results["stage6"]["passed"] == 3
         assert results["stage7"]["passed"] == 3
+        assert results["stage8"]["passed"] == 3
+        assert results["stage9"]["passed"] == 3
         assert calls[0] == ("stage1", False)
         # stage2's audio_dir should be stage1's configured output_dir
         assert str(tmp_path / "run" / "raw" / "stage1") == calls[1][1]
@@ -173,12 +189,20 @@ class TestRunPipeline:
         def fake_stage7(manifest_path, config, dry_run=False):
             return {"passed": 1, "dropped": 0, "total": 1}
 
+        def fake_stage8(manifest_path, config, dry_run=False):
+            return {"passed": 1, "dropped": 0, "total": 1}
+
+        def fake_stage9(manifest_path, config, dry_run=False):
+            return {"passed": 1, "dropped": 0, "total": 1}
+
         monkeypatch.setattr(pipeline_runner, "run_stage2", fake_stage2)
         monkeypatch.setattr(pipeline_runner, "run_stage3", fake_stage3)
         monkeypatch.setattr(pipeline_runner, "run_stage4", fake_stage4)
         monkeypatch.setattr(pipeline_runner, "run_stage5", fake_stage5)
         monkeypatch.setattr(pipeline_runner, "run_stage6", fake_stage6)
         monkeypatch.setattr(pipeline_runner, "run_stage7", fake_stage7)
+        monkeypatch.setattr(pipeline_runner, "run_stage8", fake_stage8)
+        monkeypatch.setattr(pipeline_runner, "run_stage9", fake_stage9)
 
         run_dir = tmp_path / "run"
         skipped = []
@@ -286,6 +310,51 @@ class TestRunPipeline:
             )
         assert exc_info.value.stage_key == "stage7"
 
+    def test_stage8_failure_raises_pipeline_error_with_stage_key(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(pipeline_runner, "run_stage1", lambda config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage2", lambda audio_dir, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage3", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage4", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage5", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage6", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage7", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+
+        def failing_stage8(manifest_path, config, dry_run=False):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(pipeline_runner, "run_stage8", failing_stage8)
+
+        with pytest.raises(PipelineError) as exc_info:
+            run_pipeline(
+                run_dir=tmp_path / "run",
+                input_kind="drive",
+                drive_folder_url="https://drive.google.com/drive/folders/xyz",
+            )
+        assert exc_info.value.stage_key == "stage8"
+
+    def test_stage9_failure_raises_pipeline_error_with_stage_key(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(pipeline_runner, "run_stage1", lambda config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage2", lambda audio_dir, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage3", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage4", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage5", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage6", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage7", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+        monkeypatch.setattr(pipeline_runner, "run_stage8", lambda manifest_path, config, dry_run=False: {"passed": 1, "dropped": 0, "total": 1})
+
+        def failing_stage9(manifest_path, config, dry_run=False):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(pipeline_runner, "run_stage9", failing_stage9)
+
+        with pytest.raises(PipelineError) as exc_info:
+            run_pipeline(
+                run_dir=tmp_path / "run",
+                input_kind="drive",
+                drive_folder_url="https://drive.google.com/drive/folders/xyz",
+            )
+        assert exc_info.value.stage_key == "stage9"
+
     def test_missing_zip_path_for_zip_input_raises(self, tmp_path):
         with pytest.raises(ValueError):
             run_pipeline(run_dir=tmp_path / "run", input_kind="zip", zip_path=None)
@@ -389,13 +458,51 @@ class TestRunSingleStage:
         assert summary["passed"] == 1
         assert seen["manifest_path"] == Path(configs["stage6"]["output_manifest_path"])
 
+    def test_reruns_stage8_alone_using_existing_stage7_output(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir, drive_folder_url="https://drive.google.com/drive/folders/xyz")
+        Path(configs["stage7"]["output_manifest_path"]).parent.mkdir(parents=True, exist_ok=True)
+        Path(configs["stage7"]["output_manifest_path"]).write_text('{"local_path": "a.wav"}\n')
+
+        seen = {}
+
+        def fake_stage8(manifest_path, config, dry_run=False):
+            seen["manifest_path"] = Path(manifest_path)
+            return {"passed": 1, "dropped": 0, "total": 1}
+
+        monkeypatch.setattr(pipeline_runner, "run_stage8", fake_stage8)
+
+        summary = run_single_stage("stage8", run_dir, configs, input_kind="drive")
+
+        assert summary["passed"] == 1
+        assert seen["manifest_path"] == Path(configs["stage7"]["output_manifest_path"])
+
+    def test_reruns_stage9_alone_using_existing_stage8_output(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir, drive_folder_url="https://drive.google.com/drive/folders/xyz")
+        Path(configs["stage8"]["output_manifest_path"]).parent.mkdir(parents=True, exist_ok=True)
+        Path(configs["stage8"]["output_manifest_path"]).write_text('{"local_path": "a.wav"}\n')
+
+        seen = {}
+
+        def fake_stage9(manifest_path, config, dry_run=False):
+            seen["manifest_path"] = Path(manifest_path)
+            return {"passed": 1, "dropped": 0, "total": 1}
+
+        monkeypatch.setattr(pipeline_runner, "run_stage9", fake_stage9)
+
+        summary = run_single_stage("stage9", run_dir, configs, input_kind="drive")
+
+        assert summary["passed"] == 1
+        assert seen["manifest_path"] == Path(configs["stage8"]["output_manifest_path"])
+
     def test_unimplemented_stage_raises_pipeline_error(self, tmp_path):
         run_dir = tmp_path / "run"
         configs = build_stage_configs(run_dir, drive_folder_url="https://drive.google.com/drive/folders/xyz")
 
         with pytest.raises(PipelineError) as exc_info:
-            run_single_stage("stage8", run_dir, configs, input_kind="drive")
-        assert exc_info.value.stage_key == "stage8"
+            run_single_stage("stage10", run_dir, configs, input_kind="drive")
+        assert exc_info.value.stage_key == "stage10"
 
     def test_stage_exception_is_wrapped_in_pipeline_error(self, tmp_path, monkeypatch):
         run_dir = tmp_path / "run"
@@ -474,3 +581,21 @@ class TestStageRerunReady:
         Path(configs["stage6"]["output_manifest_path"]).parent.mkdir(parents=True, exist_ok=True)
         Path(configs["stage6"]["output_manifest_path"]).write_text("{}\n")
         assert stage_rerun_ready("stage7", run_dir, configs, "drive") is True
+
+    def test_stage8_ready_once_stage7_output_manifest_exists(self, tmp_path):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir)
+        assert stage_rerun_ready("stage8", run_dir, configs, "drive") is False
+
+        Path(configs["stage7"]["output_manifest_path"]).parent.mkdir(parents=True, exist_ok=True)
+        Path(configs["stage7"]["output_manifest_path"]).write_text("{}\n")
+        assert stage_rerun_ready("stage8", run_dir, configs, "drive") is True
+
+    def test_stage9_ready_once_stage8_output_manifest_exists(self, tmp_path):
+        run_dir = tmp_path / "run"
+        configs = build_stage_configs(run_dir)
+        assert stage_rerun_ready("stage9", run_dir, configs, "drive") is False
+
+        Path(configs["stage8"]["output_manifest_path"]).parent.mkdir(parents=True, exist_ok=True)
+        Path(configs["stage8"]["output_manifest_path"]).write_text("{}\n")
+        assert stage_rerun_ready("stage9", run_dir, configs, "drive") is True

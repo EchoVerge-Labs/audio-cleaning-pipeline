@@ -56,7 +56,17 @@ diarize = ["pyannote-audio>=3.1"]
 # Google Drive input path: `poetry install -E app -E gdrive`.
 app = ["streamlit>=1.30"]
 
-# Dagster orchestration layer (src/orchestration/). Wraps stages 1-7 as
+# Stage 9's DNSMOS quality scoring, via the `speechmos` package (a thin
+# ONNX Runtime wrapper around Microsoft's pretrained DNSMOS models -- no
+# torch/TensorFlow needed). speechmos 0.0.1.1's own metadata declares no
+# dependencies at all despite importing librosa/onnxruntime/requests
+# unconditionally -- pinned here explicitly so the extra actually works.
+# Imported lazily inside quality_backend.py so stage9's own logic
+# (quality_tag.py) and its tests stay importable without this extra
+# installed.
+quality = ["speechmos>=0.0.1", "librosa>=0.10", "onnxruntime>=1.16", "requests>=2.30"]
+
+# Dagster orchestration layer (src/orchestration/). Wraps stages 1-9 as
 # software-defined assets purely for run history/scheduling/observability
 # in the `dagster dev` UI -- it calls each stage's existing
 # load_config()/process() unchanged, same as the CLI and Streamlit

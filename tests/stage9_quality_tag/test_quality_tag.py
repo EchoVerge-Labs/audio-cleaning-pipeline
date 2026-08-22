@@ -1,0 +1,119 @@
+"""Tests for process()'s tagging behavior using an in-memory fake quality
+backend (no speechmos/onnxruntime required)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Dict
+
+from src.stage9_quality_tag.quality_tag import DEFAULT_CONFIG, process
+
+
+class FakeQualityBackend:
+    def __init__(self, score_by_path: Dict[str, float]):
+        self._score_by_path = score_by_path
+
+    def score(self, path, sample_rate):
+        return self._score_by_path[str(path)]
+
+
+def _config_for(tmp_path: Path, **overrides) -> dict:
+    config = dict(DEFAULT_CONFIG)
+    config.update(
+        {
+            "output_manifest_path": str(tmp_path / "manifests" / "stage9_manifest.jsonl"),
+            "dropped_log_path": str(tmp_path / "logs" / "stage9_dropped.jsonl"),
+        }
+    )
+    config.update(overrides)
+    return config
+
+
+def _write_manifest(path: Path, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for record in records:
+            f.write(json.dumps(record) + "\n")
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    with path.open() as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+class TestProcess:
+    def test_keeps_and_tags_clip_with_quality_score(self, tmp_path):
+        clip = tmp_path / "clip_000.wav"
+        clip.write_bytes(b"fake")
+        manifest_path = tmp_path / "manifests" / "stage8_manifest.jsonl"
+        _write_manifest(
+            manifest_path,
+            [{"local_path": str(clip), "source_video_id": "abc123", "matrix_language": "si", "sample_rate": 16000}],
+        )
+        config = _config_for(tmp_path)
+        backend = FakeQualityBackend({str(clip): 3.7})
+
+        summary = process(manifest_path, config, dry_run=False, quality_backend=backend)
+
+        assert summary == {"passed": 1, "dropped": 0, "total": 1}
+        entry = _read_jsonl(Path(config["output_manifest_path"]))[0]
+        assert entry["source_video_id"] == "abc123"  # carried forward from stage8
+        assert entry["matrix_language"] == "si"
+        assert entry["quality_score"] == 3.7
+
+    def test_low_quality_score_is_never_dropped(self, tmp_path):
+        # Quality is a tag, never a filter -- see CLAUDE.md.
+        clip = tmp_path / "clip_000.wav"
+        clip.write_bytes(b"fake")
+        manifest_path = tmp_path / "manifests" / "stage8_manifest.jsonl"
+        _write_manifest(manifest_path, [{"local_path": str(clip)}])
+        config = _config_for(tmp_path)
+        backend = FakeQualityBackend({str(clip): 1.1})
+
+        summary = process(manifest_path, config, dry_run=False, quality_backend=backend)
+
+        assert summary == {"passed": 1, "dropped": 0, "total": 1}
+        entry = _read_jsonl(Path(config["output_manifest_path"]))[0]
+        assert entry["quality_score"] == 1.1
+
+    def test_missing_file_is_dropped(self, tmp_path):
+        manifest_path = tmp_path / "manifests" / "stage8_manifest.jsonl"
+        _write_manifest(manifest_path, [{"local_path": str(tmp_path / "does_not_exist.wav")}])
+        config = _config_for(tmp_path)
+
+        summary = process(manifest_path, config, dry_run=False, quality_backend=FakeQualityBackend({}))
+
+        assert summary == {"passed": 0, "dropped": 1, "total": 1}
+        dropped = _read_jsonl(Path(config["dropped_log_path"]))
+        assert dropped[0]["reason"] == "missing_file"
+
+    def test_scoring_failure_is_dropped(self, tmp_path):
+        clip = tmp_path / "clip_000.wav"
+        clip.write_bytes(b"fake")
+        manifest_path = tmp_path / "manifests" / "stage8_manifest.jsonl"
+        _write_manifest(manifest_path, [{"local_path": str(clip)}])
+        config = _config_for(tmp_path)
+
+        class FailingBackend:
+            def score(self, path, sample_rate):
+                raise RuntimeError("boom")
+
+        summary = process(manifest_path, config, dry_run=False, quality_backend=FailingBackend())
+
+        assert summary == {"passed": 0, "dropped": 1, "total": 1}
+        dropped = _read_jsonl(Path(config["dropped_log_path"]))
+        assert dropped[0]["reason"] == "scoring_failed"
+
+    def test_dry_run_still_writes_manifest_and_dropped_log(self, tmp_path):
+        clip = tmp_path / "clip_000.wav"
+        clip.write_bytes(b"fake")
+        manifest_path = tmp_path / "manifests" / "stage8_manifest.jsonl"
+        _write_manifest(manifest_path, [{"local_path": str(clip)}])
+        config = _config_for(tmp_path)
+        backend = FakeQualityBackend({str(clip): 4.2})
+
+        summary = process(manifest_path, config, dry_run=True, quality_backend=backend)
+
+        assert summary == {"passed": 1, "dropped": 0, "total": 1}
+        assert Path(config["output_manifest_path"]).exists()

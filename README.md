@@ -18,8 +18,8 @@ per-clip metadata schema, and the "tag, don't drop" conventions).
 | 5 | Speech vs music/noise | `src/stage5_speech_music` | Drop music/noise-only segments |
 | 6 | Language tagging | `src/stage6_language_id` | VoxLingua107 — tags `matrix_language`/`code_mix`, doesn't filter code-mixed speech |
 | 7 | Speaker diarization | `src/stage7_speaker_diarization` | pyannote-audio — tags `overlap_flag`, doesn't filter |
-| 8 | Segment-level dedup | *(not yet implemented)* | Catch repeated intros/jingles |
-| 9 | Quality tag | *(not yet implemented)* | DNSMOS/Brouhaha quality scoring |
+| 8 | Segment-level dedup | `src/stage8_dedup_segment` | Spectral-fingerprint dedup, grouped by channel — catches reused jingles/intros stage 1 can't |
+| 9 | Quality tag | `src/stage9_quality_tag` | DNSMOS (`speechmos`) — tags `quality_score`, doesn't filter |
 | 10 | Manual spot-check | manual | ~20 random clips per source before promotion |
 
 Each stage is a standalone, pure function over a manifest (jsonl) and can
@@ -37,7 +37,7 @@ be run independently — see [Running a stage directly](#running-a-stage-directl
 ### Install
 
 Clone the repo and install the full environment — core pipeline (stages
-1–7), stage 1's Google Drive access, the Streamlit frontend, and
+1–9), stage 1's Google Drive access, the Streamlit frontend, and
 dev/test tooling — via `poetry.lock`:
 
 ```bash
@@ -64,8 +64,12 @@ poetry install --extras "torch"               # + stage4 Silero VAD (also needed
 poetry install --extras "inaseg"              # + stage5 inaSpeechSegmenter
 poetry install --extras "langid torch"        # + stage6 VoxLingua107/SpeechBrain
 poetry install --extras "diarize torch"       # + stage7 pyannote-audio
+poetry install --extras "quality"             # + stage9 DNSMOS (speechmos)
 poetry install --extras "dagster"             # + Dagster orchestration UI/CLI
 ```
+
+Stage 8 (segment-level dedup) needs no extra — its spectral fingerprint is
+plain numpy over the already-core `soundfile`/`numpy` dependencies.
 
 ### Credentials
 
@@ -105,16 +109,16 @@ dvc push   # push newly produced corpus/metadata
 
 ## Running the pipeline
 
-There are three ways to run stages 1–7, all calling the exact same
+There are three ways to run stages 1–9, all calling the exact same
 `load_config()`/`process()` functions underneath — pick whichever fits
 what you're doing:
 
 ### Dagster (orchestration, run history, per-asset observability)
 
-`src/orchestration/` wraps each of stages 1–7 as a Dagster
+`src/orchestration/` wraps each of stages 1–9 as a Dagster
 [software-defined asset](https://docs.dagster.io/concepts/assets/software-defined-assets),
 chained in pipeline order (`stage1_video_dedup → ... →
-stage7_speaker_diarization`). It's a thin wrapper — every asset just loads
+stage9_quality_tag`). It's a thin wrapper — every asset just loads
 that stage's `configs/stageN.yaml` and calls its existing `process()`;
 no stage logic, config schema, or "tag don't drop" behavior changes.
 
@@ -133,7 +137,7 @@ poetry run dagster asset materialize -m src.orchestration.definitions --select "
 
 ### Frontend
 
-The Streamlit app also orchestrates stages 1–7 end to end (Google Drive
+The Streamlit app also orchestrates stages 1–9 end to end (Google Drive
 folder or a zip upload as input, with per-stage rerun/refresh), scoping
 each run's manifests/logs/output under `data/runs/<run_id>/` instead of
 the shared `configs/*.yaml` paths Dagster and the CLI use:
@@ -163,6 +167,6 @@ poetry run pytest
 
 Tests use small synthetic manifests rather than real audio, except where a
 test is specifically exercising audio-processing logic. Model-backed
-stages (4, 6, 7) are tested against fake backends so the suite doesn't
+stages (4, 6, 7, 9) are tested against fake backends so the suite doesn't
 require the optional heavy dependencies or gated model downloads to be
 installed.

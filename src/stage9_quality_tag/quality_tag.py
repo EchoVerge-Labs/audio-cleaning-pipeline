@@ -1,0 +1,142 @@
+"""Stage 9: quality tag.
+
+Reads the stage8 manifest and runs a DNSMOS quality model over each clip.
+This is a TAGGING step, not a filter -- every clip is kept, annotated with
+`quality_score` (DNSMOS OVRL, an estimated overall perceptual-quality MOS,
+roughly 1-5). Downstream training decides whether/how to use it (a hard
+filter, quality-weighted sampling, etc.) -- see CLAUDE.md.
+
+Only technical failures (missing file, a scoring crash) cause a drop.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+
+from .quality_backend import DNSMOSBackend, QualityBackend
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "manifest_path": "data/manifests/stage8_manifest.jsonl",
+    "output_manifest_path": "data/manifests/stage9_manifest.jsonl",
+    "dropped_log_path": "data/logs/stage9_dropped.jsonl",
+}
+
+STAGE_NAME = "stage9_quality_tag"
+
+
+def _read_manifest(manifest_path: Path) -> List[Dict[str, Any]]:
+    records = []
+    with manifest_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                records.append(json.loads(line))
+    return records
+
+
+def process(
+    manifest_path: Path,
+    config: Dict[str, Any],
+    dry_run: bool = False,
+    quality_backend: Optional[QualityBackend] = None,
+) -> Dict[str, int]:
+    """Run DNSMOS quality scoring over every stage8 manifest entry, tagging
+    each kept clip with `quality_score`.
+
+    Writes the stage9 manifest and dropped-log jsonl files (both always
+    (re)written). This stage never writes audio -- `dry_run` only
+    suppresses the extra "would keep" log line, since there's no file
+    write to skip.
+    """
+    manifest_path = Path(manifest_path)
+    output_manifest_path = Path(config["output_manifest_path"])
+    dropped_log_path = Path(config["dropped_log_path"])
+
+    output_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    dropped_log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if quality_backend is None:
+        quality_backend = DNSMOSBackend()
+
+    records = _read_manifest(manifest_path)
+    passed = 0
+    dropped = 0
+
+    def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
+        nonlocal dropped
+        dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
+        dropped += 1
+
+    with output_manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
+        "w", encoding="utf-8"
+    ) as dropped_f:
+        for record in records:
+            src = Path(record["local_path"])
+
+            if not src.exists():
+                log_dropped(str(src), "missing_file")
+                continue
+
+            try:
+                score = quality_backend.score(src, int(record.get("sample_rate", 16000)))
+            except Exception as exc:
+                log_dropped(str(src), "scoring_failed")
+                logger.warning("quality scoring failed for %s: %s", src, exc)
+                continue
+
+            out_record = dict(record)
+            out_record["quality_score"] = round(float(score), 4)
+            manifest_f.write(json.dumps(out_record) + "\n")
+            passed += 1
+
+            if dry_run:
+                logger.info("[dry-run] would keep %s (quality_score=%.2f)", src, score)
+
+    logger.info("%s: %d passed, %d dropped, %d total", STAGE_NAME, passed, dropped, len(records))
+    return {"passed": passed, "dropped": dropped, "total": passed + dropped}
+
+
+def load_config(config_path: Optional[Path]) -> Dict[str, Any]:
+    config = dict(DEFAULT_CONFIG)
+    if config_path is not None and Path(config_path).exists():
+        with Path(config_path).open("r", encoding="utf-8") as f:
+            user_config = yaml.safe_load(f) or {}
+        config.update(user_config)
+    return config
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Stage 9: quality tag")
+    parser.add_argument(
+        "--manifest", type=Path, default=None, help="Path to stage8 manifest (overrides config manifest_path)"
+    )
+    parser.add_argument(
+        "--config", type=Path, default=Path("configs/stage9.yaml"), help="Path to stage9 YAML config"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Log tagging decisions without the extra 'would keep' detail"
+    )
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    args = build_arg_parser().parse_args(argv)
+
+    config = load_config(args.config)
+    manifest_path = args.manifest or Path(config["manifest_path"])
+    summary = process(manifest_path, config, dry_run=args.dry_run)
+    logger.info("done: %s", summary)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

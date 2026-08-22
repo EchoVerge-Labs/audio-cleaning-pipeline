@@ -1,4 +1,4 @@
-"""Tests for the Dagster asset graph: correct stage1-7 asset keys and
+"""Tests for the Dagster asset graph: correct stage1-9 asset keys and
 dependency ordering. Doesn't materialize anything (that needs real configs
 + audio), just checks the graph Dagster builds from src/orchestration/assets.py."""
 
@@ -16,6 +16,8 @@ EXPECTED_CHAIN = [
     "stage5_speech_music",
     "stage6_language_tagging",
     "stage7_speaker_diarization",
+    "stage8_segment_dedup",
+    "stage9_quality_tag",
 ]
 
 
