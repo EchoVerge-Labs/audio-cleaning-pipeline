@@ -150,7 +150,19 @@ input_kind = INPUT_LABELS[input_kind_label]
 drive_folder_url = ""
 uploaded_zip = None
 sheet_tabs: list[str] = []
-max_rows = None
+allowed_genres: list[str] | None = None
+genre_max_rows: dict[str, int] | None = None
+
+# All genre folder names that exist under Sinhala/ and Tamil/ in Drive.
+KNOWN_GENRES = [
+    "drama",
+    "education",
+    "interview",
+    "news",
+    "podcast_or_discussion",
+    "political_speech",
+    "vlog",
+]
 
 
 def _warn_missing_client_secret() -> None:
@@ -184,16 +196,45 @@ if input_kind == "sheet":
         ),
         accept_new_options=True,
     )
-    # Defaulting to 1 makes the safe thing the easy thing: a first run
-    # against a live sheet processes one row and writes back one row, so a
-    # misconfigured genre or language shows up on one video, not a hundred.
-    max_rows = st.number_input(
-        "Rows to process this run",
-        min_value=1,
-        value=1,
-        step=1,
-        help="Caps how many pending rows stage 0 takes. Start at 1 to test the whole loop end to end.",
+    # Genre filter — default = all genres selected (same behaviour as before).
+    # Deselect one or more to process only specific genres this run.
+    selected_genres = st.multiselect(
+        "Genres to process",
+        options=KNOWN_GENRES,
+        default=KNOWN_GENRES,
+        help=(
+            "Limit this run to specific genres. Only rows whose genre matches "
+            "a selected entry will be downloaded and cleaned. Rows with other genres "
+            "are skipped and logged to dropped.jsonl with reason 'genre_not_selected'. "
+            "Leave all selected to process every genre (the default)."
+        ),
     )
+    # Pass None when everything is selected (no filtering needed) so the
+    # stage 0 fast-path (no filter object to build) is preserved.
+    allowed_genres = None if set(selected_genres) == set(KNOWN_GENRES) else selected_genres
+
+    # Per-genre row limits.
+    # Default is 1 per genre -- keeps the "safe thing is the easy thing"
+    # principle: a first run against a live sheet processes 1 row per genre,
+    # so a misconfigured genre or language shows up on a single video, not a
+    # hundred.
+    genres_to_show = selected_genres if selected_genres else KNOWN_GENRES
+    st.markdown("**Rows to process per genre this run**")
+    _genre_cols_per_row = 3
+    _genre_rows: dict[str, int] = {}
+    for _i in range(0, len(genres_to_show), _genre_cols_per_row):
+        _batch = genres_to_show[_i : _i + _genre_cols_per_row]
+        _cols = st.columns(_genre_cols_per_row)
+        for _j, _genre in enumerate(_batch):
+            _genre_rows[_genre] = _cols[_j].number_input(
+                _genre,
+                min_value=1,
+                value=1,
+                step=1,
+                key=f"genre_rows_{_genre}",
+                help=f"How many pending {_genre!r} rows to process this run.",
+            )
+    genre_max_rows = _genre_rows
     _warn_missing_client_secret()
 elif input_kind == "drive":
     drive_folder_url = st.text_input(
@@ -253,7 +294,8 @@ if run_clicked:
             drive_folder_url,
             input_kind=input_kind,
             sheet_tabs=sheet_tabs,
-            max_rows=int(max_rows) if max_rows else None,
+            allowed_genres=allowed_genres,
+            genre_max_rows=genre_max_rows,
         ),
         "stage_status": _pending_stage_status(),
         "last_message": None,

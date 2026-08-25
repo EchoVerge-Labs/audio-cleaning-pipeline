@@ -94,6 +94,25 @@ dedup_by_source_video_id: false
 # is the same knob, and is how you do a single-file test run.
 max_rows: null
 
+# Process only rows matching these genres. null (or the key absent) means
+# all genres pass. Set to a list to limit a run to specific genres, e.g.:
+#   allowed_genres: [news, drama]
+# Genre matching is case-insensitive. Skipped rows are logged to
+# dropped.jsonl with reason "genre_not_selected" so nothing disappears
+# silently. In the Streamlit UI, the "Genres to process" multiselect
+# controls this per-run without editing this file.
+allowed_genres: null
+
+# Per-genre row caps for a single run. null (or a missing key) means no
+# limit for that genre. e.g.:
+#   genre_max_rows:
+#     news: 5
+#     drama: 2
+# Rows over the cap are logged with reason "genre_row_limit_reached".
+# In the Streamlit UI, the per-genre number inputs control this per-run;
+# the global max_rows is kept as an emergency overall cap if needed.
+genre_max_rows: null
+
 # Check that Pre Processed Data/<Language>/<Genre>/ actually exists before
 # downloading anything, so a genre typo costs one Drive listing instead of
 # a full download + VAD + langid + diarization pass with nowhere to put

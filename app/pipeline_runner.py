@@ -183,6 +183,8 @@ def build_stage_configs(
     spreadsheet_id: str = "",
     sheet_tabs: Optional[List[str]] = None,
     max_rows: Optional[int] = None,
+    allowed_genres: Optional[List[str]] = None,
+    genre_max_rows: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Load each implemented stage's YAML config (respecting any tuned
     thresholds) and redirect its manifest/log/output paths under `run_dir`
@@ -203,6 +205,12 @@ def build_stage_configs(
         stage0_overrides["spreadsheet_id"] = spreadsheet_id
     if sheet_tabs:
         stage0_overrides["sheet_tabs"] = list(sheet_tabs)
+    # None means "all genres" -- only pass when the caller narrowed the list.
+    if allowed_genres is not None:
+        stage0_overrides["allowed_genres"] = list(allowed_genres)
+    # Per-genre row caps -- only set when the UI supplied them.
+    if genre_max_rows is not None:
+        stage0_overrides["genre_max_rows"] = dict(genre_max_rows)
     stage0_config.update(stage0_overrides)
 
     stage1_config = load_stage1_config(STAGE1_CONFIG_PATH)

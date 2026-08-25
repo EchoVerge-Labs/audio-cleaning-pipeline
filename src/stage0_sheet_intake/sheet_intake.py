@@ -108,6 +108,17 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "default_license": None,
     "dedup_by_source_video_id": False,
     "max_rows": None,
+    # Per-genre row cap: {genre_name: max_rows_for_that_genre}.
+    # e.g. {"news": 5, "drama": 2} processes up to 5 news rows and 2 drama
+    # rows per run. None (or a missing key for a genre) = no limit for that
+    # genre. genre_max_rows takes precedence over max_rows for individual
+    # genres; max_rows still acts as an overall emergency cap if set.
+    # Genre keys are matched case-insensitively.
+    "genre_max_rows": None,
+    # None = no genre filter (all genres pass). Set to a list of genre
+    # strings (e.g. ["news", "drama"]) to process only those genres.
+    # Genre matching is case-insensitive.
+    "allowed_genres": None,
     "drive_root_folder_id": "",
     "preprocessed_root_folder_name": "Pre Processed Data",
     "validate_target_folder": True,
@@ -420,6 +431,26 @@ def process(
     seen: Dict[str, str] = {}
     dedup = bool(config.get("dedup_by_source_video_id", False))
 
+    # Build a normalised set of allowed genres once (None = all genres pass).
+    raw_allowed = config.get("allowed_genres") or None
+    allowed_genres: Optional[set] = (
+        {g.strip().lower() for g in raw_allowed if g and g.strip()} if raw_allowed else None
+    )
+    if allowed_genres is not None:
+        logger.info("genre filter active: %s", sorted(allowed_genres))
+
+    # Per-genre row caps: {normalised_genre: limit}. None = no per-genre cap.
+    raw_genre_max = config.get("genre_max_rows") or None
+    genre_max_rows: Optional[Dict[str, int]] = (
+        {k.strip().lower(): int(v) for k, v in raw_genre_max.items() if k and v is not None}
+        if raw_genre_max
+        else None
+    )
+    # Running tally of how many rows have passed for each genre this run.
+    passed_per_genre: Dict[str, int] = {}
+    if genre_max_rows is not None:
+        logger.info("per-genre row limits: %s", genre_max_rows)
+
     with manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
         "w", encoding="utf-8"
     ) as dropped_f:
@@ -439,8 +470,10 @@ def process(
             )
 
         for row, resolved in pending:
+            # Global emergency cap (still respected if set, but now secondary
+            # to per-genre limits which are the primary UI control).
             if max_rows is not None and passed >= int(max_rows):
-                logger.info("reached max_rows=%s, stopping", max_rows)
+                logger.info("reached global max_rows=%s, stopping", max_rows)
                 break
 
             try:
@@ -450,6 +483,34 @@ def process(
                 dropped += 1
                 logger.warning("row %d of %r dropped (%s): %s", row.row_number, row.tab, exc.reason, exc)
                 continue
+
+            # Genre filter: skip rows whose genre isn't in the allowed set.
+            # Logged so nothing disappears silently (CLAUDE.md convention).
+            if allowed_genres is not None and item.genre.strip().lower() not in allowed_genres:
+                log_dropped(row, "genre_not_selected", genre=item.genre, allowed=sorted(allowed_genres))
+                dropped += 1
+                logger.debug("row %d of %r skipped (genre %r not in allowed set)", row.row_number, row.tab, item.genre)
+                continue
+
+            # Per-genre row cap: skip this row if we've already hit the limit
+            # for its genre. Unlike the global max_rows, this is a continue
+            # (not a break) so other genres keep processing.
+            genre_key = item.genre.strip().lower()
+            if genre_max_rows is not None:
+                genre_limit = genre_max_rows.get(genre_key)
+                if genre_limit is not None and passed_per_genre.get(genre_key, 0) >= genre_limit:
+                    log_dropped(
+                        row,
+                        "genre_row_limit_reached",
+                        genre=item.genre,
+                        limit=genre_limit,
+                    )
+                    dropped += 1
+                    logger.debug(
+                        "row %d of %r skipped (genre %r hit limit of %d)",
+                        row.row_number, row.tab, item.genre, genre_limit,
+                    )
+                    continue
 
             if dedup and item.source_video_id in seen:
                 log_dropped(row, "duplicate_video", duplicate_of=seen[item.source_video_id])
@@ -508,6 +569,7 @@ def process(
             seen[item.source_video_id] = item.raw_name or item.drive_file_id
             manifest_f.write(json.dumps(work_item_record(item, dest, config)) + "\n")
             passed += 1
+            passed_per_genre[genre_key] = passed_per_genre.get(genre_key, 0) + 1
 
     logger.info("%s: %d passed, %d dropped, %d pending rows", STAGE_NAME, passed, dropped, len(pending))
     return {"passed": passed, "dropped": dropped, "total": len(pending)}
