@@ -1,0 +1,39 @@
+# Stage 8: segment-level dedup
+#
+# Reads the stage7 manifest and computes a compact spectral fingerprint
+# for each clip's audio, then compares it against every clip already kept
+# in the same group_by_field group (default: same channel) -- similarity
+# above similarity_threshold marks a later clip a duplicate of an earlier
+# one. Catches repeated intros/reused clips (e.g. the same jingle reused
+# across many videos on one channel) that stage1's video-level dedup
+# can't, since stage1 only dedups whole videos by filename, before any
+# audio is even downloaded.
+#
+# NOTE: group_by_field defaults to "channel", which reaches this stage
+# only when stage2 has `upstream_manifest_path` set -- stage2 globs
+# audio_dir rather than reading stage0/1's manifest, so without that join
+# channel/source_video_id/license don't survive past it and grouping
+# silently falls back to comparing across the whole corpus. The
+# Streamlit/Dagster runners set it for Drive and sheet-driven runs; a zip
+# upload has no upstream manifest, so set this to null explicitly for
+# those to make the corpus-wide comparison intentional.
+
+manifest_path: "data/manifests/stage7_manifest.jsonl"
+output_manifest_path: "data/manifests/stage8_manifest.jsonl"
+dropped_log_path: "data/logs/stage8_dropped.jsonl"
+
+group_by_field: "channel"
+
+# Fraction of matching fingerprint bits above which two clips count as the
+# same reused segment.
+similarity_threshold: 0.95
+
+# Skip comparing two fingerprints outright if their lengths (frame counts)
+# differ by more than this fraction of the longer one -- clips of very
+# different duration can't be the same reused segment.
+max_length_diff_ratio: 0.1
+
+# Fingerprinting tuning, passed through to fingerprint.compute_fingerprint().
+frame_size: 2048
+hop_size: 1024
+num_bands: 33

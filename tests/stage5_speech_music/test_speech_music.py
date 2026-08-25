@@ -15,6 +15,8 @@ from src.stage5_speech_music.speech_music import (
     DEFAULT_CONFIG,
     _dominant_non_speech_reason,
     classify_speech_ratio,
+    gender_durations,
+    label_ratios,
     process,
 )
 
@@ -197,3 +199,81 @@ class TestProcess:
 
         assert summary == {"passed": 1, "dropped": 0, "total": 1}
         assert Path(config["output_manifest_path"]).exists()
+
+
+class TestLabelRatios:
+    def test_reports_each_label_against_the_analyzed_duration(self):
+        durations = {"speech": 8.0, "music": 2.0}
+        assert label_ratios(durations, {"music": "music_ratio", "noise": "noise_ratio"}) == {
+            "music_ratio": 0.2,
+            # Looked for and genuinely absent -- 0.0, not omitted.
+            "noise_ratio": 0.0,
+        }
+
+    def test_empty_durations_report_nothing(self):
+        assert label_ratios({}, {"music": "music_ratio"}) == {}
+
+
+class TestGenderDurations:
+    def test_reports_male_and_female_speaking_time(self):
+        durations = {"male": 6.0, "female": 2.0, "music": 1.0}
+        assert gender_durations(durations) == {"male_speech_s": 6.0, "female_speech_s": 2.0}
+
+    def test_one_gender_present_still_reports_the_other_as_zero(self):
+        # A real measurement: nobody female spoke in this clip.
+        assert gender_durations({"male": 6.0}) == {"male_speech_s": 6.0, "female_speech_s": 0.0}
+
+    def test_absent_entirely_when_detect_gender_was_off(self):
+        # "speech" not "male"/"female" -- the run didn't measure gender, so
+        # stage 10 must inherit rather than see a misleading 0.0.
+        assert gender_durations({"speech": 8.0, "music": 2.0}) == {}
+
+
+class TestProcessRecordsTheRestOfTheLabels:
+    def test_music_and_noise_ratios_land_on_the_kept_record(self, tmp_path):
+        clip = tmp_path / "clip_000.wav"
+        clip.write_bytes(b"fake")
+        manifest_path = tmp_path / "manifests" / "stage4_manifest.jsonl"
+        _write_manifest(manifest_path, [{"local_path": str(clip)}])
+        config = _config_for(tmp_path)
+        backend = FakeSegmenterBackend(
+            {str(clip): [("speech", 0.0, 7.0), ("music", 7.0, 9.0), ("noise", 9.0, 10.0)]}
+        )
+
+        process(manifest_path, config, dry_run=False, segmenter_backend=backend)
+
+        (entry,) = _read_jsonl(Path(config["output_manifest_path"]))
+        assert entry["speech_ratio"] == pytest.approx(0.7)
+        assert entry["music_ratio"] == pytest.approx(0.2)
+        assert entry["noise_ratio"] == pytest.approx(0.1)
+
+    def test_gendered_spans_record_speaking_time_per_gender(self, tmp_path):
+        clip = tmp_path / "clip_000.wav"
+        clip.write_bytes(b"fake")
+        manifest_path = tmp_path / "manifests" / "stage4_manifest.jsonl"
+        _write_manifest(manifest_path, [{"local_path": str(clip)}])
+        config = _config_for(tmp_path, detect_gender=True)
+        backend = FakeSegmenterBackend({str(clip): [("male", 0.0, 6.0), ("female", 6.0, 10.0)]})
+
+        process(manifest_path, config, dry_run=False, segmenter_backend=backend)
+
+        (entry,) = _read_jsonl(Path(config["output_manifest_path"]))
+        assert entry["male_speech_s"] == pytest.approx(6.0)
+        assert entry["female_speech_s"] == pytest.approx(4.0)
+        # Gendered labels still count as speech, so the drop decision is
+        # unaffected by whether detect_gender is on.
+        assert entry["speech_ratio"] == pytest.approx(1.0)
+
+    def test_ungendered_run_leaves_the_gender_fields_off_entirely(self, tmp_path):
+        clip = tmp_path / "clip_000.wav"
+        clip.write_bytes(b"fake")
+        manifest_path = tmp_path / "manifests" / "stage4_manifest.jsonl"
+        _write_manifest(manifest_path, [{"local_path": str(clip)}])
+        config = _config_for(tmp_path)
+        backend = FakeSegmenterBackend({str(clip): [("speech", 0.0, 10.0)]})
+
+        process(manifest_path, config, dry_run=False, segmenter_backend=backend)
+
+        (entry,) = _read_jsonl(Path(config["output_manifest_path"]))
+        assert "male_speech_s" not in entry
+        assert "female_speech_s" not in entry

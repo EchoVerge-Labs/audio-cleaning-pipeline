@@ -7,6 +7,12 @@ Clean scraped YouTube audio (Sinhala + Tamil) into a versioned corpus for
 self-supervised speech pretraining. Output is bulk unlabeled audio only — no transcripts, no labels.
 
 ## Pipeline stages (strict order, each stage reads/writes a manifest)
+0. **sheet intake** (sheet-driven runs only) — read the tracking
+   spreadsheet, take every row whose `preprocess_check` is unset, and
+   download those raw files. Stamps each row's **language** and **genre**
+   onto the manifest; nothing else in the pipeline knows them, and
+   stage 10 needs them to pick an upload folder. Alternative front door
+   to stage 1, not an addition: a run uses one or the other.
 1. **video-level dedup** — id/title/channel hash, cheap pass BEFORE any 
    per-file audio processing. Purpose: avoid wasting compute on reuploads.
 2. **sanity + corruption check** — soundfile/torchaudio. Drop corrupt or 
@@ -36,7 +42,14 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
    store `quality_score`, let downstream training decide whether to 
    filter or use quality-weighted sampling.
 10. **manual spot-check** — ~20 random clips per source, human review, 
-    before promoting to the clean corpus.
+    before promoting to the clean corpus, then **publish**: upload each
+    video's clips to `Pre Processed Data/<Language>/<Genre>/<video>/` in
+    Drive, append one row per clip to the `Pre-Processed-<Language>` tab,
+    and tick that video's `preprocess_check`. One video becomes many
+    clips, so the writeback is split: `YouTube-<Language>` stays one row
+    per video and only gets ticked, `Pre-Processed-<Language>` is one row
+    per clip. The code half (`src/stage10_publish/`) automates the
+    promotion, not the review — do the spot-check first.
 
 ## Non-negotiable conventions
 - Every stage is a pure function over a manifest (jsonl): never mutate 
@@ -51,12 +64,53 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
   duplication, wrong language entirely, non-speech content.
 - Config values (thresholds, paths, model checkpoints) live in 
   `configs/*.yaml` — never hardcode.
+- A clip's **language and genre come from the sheet row**, never from the 
+  audio. Stage 0 stamps them, stage 2's `upstream_manifest_path` rejoins 
+  them after its glob, stages 3-9 carry them forward, stage 10 reads them. 
+  If they're missing at stage 10, that's a drop with a reason — never 
+  guess a folder to publish into.
+- Sheet columns are addressed **by header name**, never by column letter: 
+  the sheet is hand-edited and columns get inserted and renamed. Same for 
+  Drive folders, matched leniently on name (`news` finds `News`).
+- Only tick `preprocess_check` **after** every clip for that video has 
+  uploaded *and* has its row in `Pre-Processed-<Language>`. A half-
+  published video must stay visibly pending.
+- A `Pre-Processed-*` row's fields are either **inherited** from the 
+  video's `YouTube-*` row (source descriptions no model here can measure — 
+  `speaking_style`, `language_formality`, `accent_or_region`) or 
+  **derived** from the clip (`duration_minutes`, `size`, its own 
+  `source_url`, plus `code_switching`/`speaker_gender`/`speaker_count`/
+  `acoustic_condition` from stages 5-9). Which is which is config, not 
+  code: `clip_inherited_columns` / `clip_derived_columns`. Clips share 
+  their video's `source_id` and are told apart by `name_in_drive` — and 
+  because `source_id` is blank on ~80% of the source rows, 
+  `clip_fallback_columns` fills it from the pipeline's `source_video_id` 
+  when, and only when, the sheet left it empty.
+- Stages **measure**, stage 10 **renders**. A stage records numbers 
+  (`male_speech_s`, `music_ratio`, `dnsmos_bak`, `speaker_count`); the 
+  sheet's vocabulary (`both`, `studio_clean`, `multiple`) is applied only 
+  in `clip_rows.py`. Keep it that way — a mislabelled threshold must cost 
+  a stage 10 rerun, never a re-run of DNSMOS or diarization over the corpus.
+- A derived field that its stage didn't measure renders **blank**, and a 
+  blank leaves the inherited value alone. Distinguish "not measured" from 
+  a measured negative: stage 5 omits the gender fields entirely when 
+  `detect_gender` is off rather than writing 0.0, because a 0.0 would read 
+  as "no female speech in this clip".
+- Stage 10 never adds a column or a tab to the spreadsheet. A logical 
+  field with no column in the `Pre-Processed-*` tab is skipped, and a 
+  missing tab is an error — same reasoning as genre folders in Drive.
 - Track final corpus + metadata with DVC, remote is DagsHub.
 
 ## Stack
-- Python 3.11, dependency management via uv
+- Python 3.11, dependency management via Poetry
 - Each stage lives in `src/stageN_<name>/`, runnable standalone 
   (`python -m src.stage4_vad_segment --config configs/stage4.yaml`)
+- `src/integrations/` is shared Google plumbing (one OAuth loader, a 
+  header-addressed Sheets client, a read/write Drive client) — not a 
+  stage, used by stages 0 and 10
+- `src/orchestration/` wraps stages 0-10 as Dagster software-defined 
+  assets for run history/observability (`dagster dev`) -- purely additive, 
+  calls each stage's existing `load_config()`/`process()` unchanged
 - Tests use small synthetic manifests, not real audio, unless testing 
   audio-processing logic directly
 
@@ -66,5 +120,18 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
   iterated on stage-by-stage.
 - Don't silently change a tag-based stage (6, 7, 9) into a hard filter 
   — this was a deliberate design decision, ask before changing it.
+- Don't let stage 10 create language or genre folders by default. An 
+  unrecognized genre is a typo far more often than it's a new category, 
+  and a stray folder in the corpus tree is harder to notice than a drop 
+  in the log. `create_missing_genre_folders` exists for the deliberate case.
+- Don't write per-clip detail onto the `YouTube-*` rows. Those are one 
+  row per *video*; a video can produce hundreds of clips, and the whole 
+  reason `Pre-Processed-Sinhala`/`Pre-Processed-Tamil` exist is to hold 
+  the per-clip rows. `preprocess_drive_link` is the leftover of the old 
+  one-link-per-video shape: write it only where the column still exists, 
+  and never make it required.
+- Don't have stage 2 read an upstream manifest *instead of* globbing — the 
+  glob is what lets a plain zip of audio be an entry point. The 
+  `upstream_manifest_path` join is additive and defaults off.
 - Don't build ASR transcript collection into this pipeline — that's a 
   separate repo with its own alignment/QA requirements.

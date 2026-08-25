@@ -29,6 +29,21 @@ def _parse_lang_code(label: str) -> str:
     return label.split(":", 1)[0].strip()
 
 
+def _local_strategy():
+    """SpeechBrain's file-fetch strategy: copy rather than symlink.
+
+    Imported lazily like everything else SpeechBrain, and tolerant of the
+    name moving between versions -- returning None just falls back to
+    SpeechBrain's own default.
+    """
+    try:
+        from speechbrain.utils.fetching import LocalStrategy
+
+        return LocalStrategy.COPY
+    except (ImportError, AttributeError):  # pragma: no cover - version drift
+        return None
+
+
 class VoxLingua107Backend:
     """Real SpeechBrain VoxLingua107-backed implementation of LanguageIdBackend."""
 
@@ -40,11 +55,53 @@ class VoxLingua107Backend:
         import torch
         from speechbrain.inference.classifiers import EncoderClassifier
 
+        # SpeechBrain leaves lazy proxies for its optional integrations in
+        # sys.modules that raise ImportError on any attribute access,
+        # which breaks anything that later walks the module table --
+        # notably stage 7's pyannote import, in the same process. Clean
+        # up here, at the source, right after the import that creates
+        # them. See src/compat.py for the full story.
+        from src.compat import evict_unloadable_module_proxies, neutralize_speechbrain_lazy_dunders
+
+        neutralize_speechbrain_lazy_dunders()
+        evict_unloadable_module_proxies()
+
         self._torch = torch
-        self._classifier = EncoderClassifier.from_hparams(source=source, savedir=savedir)
+        # local_strategy=COPY because SpeechBrain's default is SYMLINK, and
+        # creating a symlink on Windows needs either Developer Mode or an
+        # elevated process. Without it, fetching the model dies with
+        # "OSError: [WinError 1314] A required privilege is not held by the
+        # client" -- after the download has already succeeded, which makes
+        # it look like a network problem rather than a permissions one.
+        # COPY costs one extra copy of the weights on disk and works
+        # everywhere.
+        strategy = _local_strategy()
+        extra = {"local_strategy": strategy} if strategy is not None else {}
+        self._classifier = EncoderClassifier.from_hparams(source=source, savedir=savedir, **extra)
+
+    def _load_audio(self, path: Path):
+        """Read a local clip into the tensor `classify_batch` expects.
+
+        Deliberately not `EncoderClassifier.load_audio`: that runs the path
+        through SpeechBrain's `split_path`/`fetch` pair, which exists to
+        resolve HuggingFace repo sources and mangles a Windows absolute
+        path on the way -- `E:\\FYP\\...` comes back as `E:FYP\\...`
+        (os.path.join("E:", rest) is drive-*relative*), and every clip then
+        fails to open. For a file already on disk that round trip buys
+        nothing.
+
+        The normalization it did do still matters, so `audio_normalizer`
+        is applied directly -- that's what resamples to the model's rate
+        and downmixes to mono.
+        """
+        import soundfile as sf
+
+        signal, sample_rate = sf.read(str(path), dtype="float32", always_2d=False)
+        tensor = self._torch.from_numpy(signal).to(self._classifier.device)
+        return self._classifier.audio_normalizer(tensor, sample_rate)
 
     def classify(self, path: Path, top_k: int) -> List[Tuple[str, float]]:
-        signal = self._classifier.load_audio(str(path))
+        signal = self._load_audio(path)
         out_prob, _score, _index, _text_lab = self._classifier.classify_batch(signal.unsqueeze(0))
         # classify_batch's out_prob is log-softmax output (the VoxLingua107
         # classifier head is trained with NLLLoss), not raw probabilities --

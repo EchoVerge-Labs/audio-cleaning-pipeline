@@ -1,0 +1,140 @@
+# Stage 0: sheet intake
+#
+# The sheet-driven alternative to stage 1. Reads the tracking spreadsheet
+# the scraping pipeline appends to, takes every row whose preprocess_check
+# column is still unset, and downloads exactly those raw files -- so the
+# sheet, not a folder diff, decides what still needs cleaning.
+#
+# Its other job is carrying each row's language and genre forward: those
+# decide which Pre Processed Data/<Language>/<Genre>/ folder stage 10
+# uploads the finished clips into, and they exist nowhere but the sheet.
+# Stage 0 stamps them onto every manifest record; stage 2 rejoins them via
+# its upstream_manifest_path; stages 3-9 carry them through untouched.
+
+# Copy from the sheet URL: docs.google.com/spreadsheets/d/THIS_PART/edit
+spreadsheet_id: "1laVwuZHN3V8FcPX_6s3bo9lRAy34wnU0vyxuw9MzukM"
+
+# Tabs to scan. Empty = every tab in the spreadsheet. Named explicitly
+# because the spreadsheet holds a dozen other tabs -- overviews, consent
+# logs, draft links, and the Pre-Processed-* tabs stage 10 writes clip
+# rows into. Scanning them all still works (a tab without source_url and
+# preprocess_check is skipped with a warning), it's just a wasted read per
+# tab. Naming them also makes a bare `--row N` unambiguous.
+sheet_tabs:
+  - "YouTube-Sinhala"
+  - "YouTube-Tamil"
+
+# OAuth installed-app credentials, shared with stage 1 and stage 10.
+# NOTE: the scopes below are wider than stage 1's original
+# drive.readonly -- stage 10 writes clips back into Drive and ticks the
+# sheet. If secrets/drive_token.json was minted before that change it
+# gets re-consented automatically on the next run (a browser tab opens),
+# or run `python scripts/setup_google_auth.py` to do it up front.
+credentials_path: "secrets/drive_client_secret.json"
+token_path: "secrets/drive_token.json"
+scopes:
+  - "https://www.googleapis.com/auth/drive"
+  - "https://www.googleapis.com/auth/spreadsheets"
+
+# Logical field -> the sheet header it lives under. Matching ignores case,
+# spacing, and punctuation, so "Preprocess Check" finds preprocess_check.
+# source_url and preprocess_check are required; the rest are optional and
+# treated as blank when the column isn't there.
+columns:
+  source_url: "source_url"
+  language: "language"
+  genre: "genre"
+  title: "title"
+  channel_name: "channel_name"
+  name_in_drive: "name_in_drive"
+  preprocess_check: "preprocess_check"
+  preprocess_drive_link: "preprocess_drive_link"
+
+# Cell values that mean "already preprocessed, skip this row". A checkbox
+# column reads back as TRUE/FALSE; the extra spellings cover the column
+# being a dropdown or free text instead.
+done_values: ["true", "yes", "y", "done", "1", "x", "✓", "✔"]
+
+# Language cell -> the Drive folder name under Pre Processed Data/.
+# A value that isn't listed here is an error, not a guess: filing audio
+# into the wrong language's corpus is worse than skipping the row.
+language_aliases:
+  sinhala: "Sinhala"
+  si: "Sinhala"
+  sin: "Sinhala"
+  tamil: "Tamil"
+  ta: "Tamil"
+  tam: "Tamil"
+
+# Fallback when a row's language cell is blank: if a tab's name contains
+# one of these keys, rows in it take that language. Matched the same
+# lenient way as everything else, so "youtube-tamil" matches a
+# "YouTube-Tamil" tab.
+tab_language_hints:
+  "sinhala": "Sinhala"
+  "tamil": "Tamil"
+
+# Last-resort language if the cell is blank and no tab hint matches.
+# Leave null to drop such rows instead (recommended).
+default_language: null
+
+audio_extensions: [".wav", ".mp3", ".m4a", ".opus"]
+
+# Filled into every manifest record's `license` field, same as stage 1's.
+default_license: null
+
+# Collapse rows that parse to the same channel+title (stage 1's reupload
+# dedup). Off by default because the scraping pipeline already appends one
+# row per uploaded file, so same-video rows are rare -- and a skipped row
+# stays unticked and would be reconsidered every run. Segment-level reuse
+# (shared intros/jingles) is stage 8's job either way.
+dedup_by_source_video_id: false
+
+# Stop after this many rows pass. null = no limit. `--limit 1` on the CLI
+# is the same knob, and is how you do a single-file test run.
+max_rows: null
+
+# Process only rows matching these genres. null (or the key absent) means
+# all genres pass. Set to a list to limit a run to specific genres, e.g.:
+#   allowed_genres: [news, drama]
+# Genre matching is case-insensitive. Skipped rows are logged to
+# dropped.jsonl with reason "genre_not_selected" so nothing disappears
+# silently. In the Streamlit UI, the "Genres to process" multiselect
+# controls this per-run without editing this file.
+allowed_genres: null
+
+# Per-genre row caps for a single run. null (or a missing key) means no
+# limit for that genre. e.g.:
+#   genre_max_rows:
+#     news: 5
+#     drama: 2
+# Rows over the cap are logged with reason "genre_row_limit_reached".
+# In the Streamlit UI, the per-genre number inputs control this per-run;
+# the global max_rows is kept as an emergency overall cap if needed.
+genre_max_rows: null
+
+# Check that Pre Processed Data/<Language>/<Genre>/ actually exists before
+# downloading anything, so a genre typo costs one Drive listing instead of
+# a full download + VAD + langid + diarization pass with nowhere to put
+# the result. The resolved folder id is recorded in the manifest so
+# stage 10 doesn't have to look it up again.
+drive_root_folder_id: "1OkOVRG-qiz88zgFFadfLSwjVvs_8NfBM"
+preprocessed_root_folder_name: "Pre Processed Data"
+validate_target_folder: true
+
+# Downloads are named {source_video_id}.{ext} -- identical to stage 1's
+# naming, so stage 2 can glob either stage's output without caring which
+# front door the run came through.
+output_dir: "data/raw/stage0"
+manifest_path: "data/manifests/stage0_manifest.jsonl"
+dropped_log_path: "data/logs/stage0_dropped.jsonl"
+
+# Try IPv4 addresses before IPv6 when connecting to Google. Harmless on a
+# healthy network; essential on one that advertises IPv6 but can't route it
+# to Google, where every call otherwise burns the full IPv6 timeout (~95s
+# measured) before falling back -- long past the API client's own timeout,
+# so the stage fails with a bare "[WinError 10060] connection attempt
+# failed" that looks like an outage rather than a routing problem.
+# Hosts with no IPv4 address are unaffected. Set false if you'd rather fix
+# it at the OS level (see README Troubleshooting).
+prefer_ipv4: true

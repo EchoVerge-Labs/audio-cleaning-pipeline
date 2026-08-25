@@ -12,9 +12,18 @@ drive_folder_url: "" # https://drive.google.com/drive/folders/<id>, or a bare fo
 # first interactive browser consent, so later runs are non-interactive.
 # Neither file should be committed -- both live under secrets/, which is
 # gitignored.
+#
+# The scopes are wider than this stage alone needs (it only reads): the
+# token is shared with stage 0 and stage 10, which write clips back into
+# Drive and tick the tracking sheet, and one token covering everything
+# beats three files and three consent flows. Narrow this back to
+# ["https://www.googleapis.com/auth/drive.readonly"] if you only ever run
+# stages 1-9.
 credentials_path: "secrets/drive_client_secret.json"
 token_path: "secrets/drive_token.json"
-scopes: ["https://www.googleapis.com/auth/drive.readonly"]
+scopes:
+  - "https://www.googleapis.com/auth/drive"
+  - "https://www.googleapis.com/auth/spreadsheets"
 
 # Walk subfolders of drive_folder_url too, not just its direct children.
 recursive: true

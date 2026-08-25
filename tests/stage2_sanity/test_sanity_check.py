@@ -156,3 +156,79 @@ class TestProcess:
             Path(r["local_path"]).name: r["reason"] for r in _read_jsonl(Path(config["dropped_log_path"]))
         }
         assert dropped["valid.wav"] == "dead_silent"
+
+
+class TestUpstreamMetadataJoin:
+    """The join that keeps stage0/stage1 metadata alive past stage2's glob.
+
+    Without it, language/genre (stage 10's upload target) and
+    channel/source_video_id (stage 8's dedup grouping) die here, because
+    this stage globs a directory rather than reading an upstream manifest.
+    """
+
+    def _upstream(self, tmp_path: Path, audio_dir: Path, **fields) -> str:
+        record = {"local_path": str(audio_dir / "valid.wav"), **fields}
+        path = tmp_path / "stage0_manifest.jsonl"
+        path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        return str(path)
+
+    def test_fields_are_joined_onto_matching_files(self, audio_dir, tmp_path):
+        upstream = self._upstream(
+            tmp_path,
+            audio_dir,
+            language="Tamil",
+            genre="news",
+            channel="Some Channel",
+            source_video_id="abc123",
+            sheet_row=2,
+        )
+        config = _config_for(tmp_path, upstream_manifest_path=upstream)
+
+        process(audio_dir, config, dry_run=True)
+
+        (record,) = _read_jsonl(Path(config["manifest_path"]))
+        assert record["language"] == "Tamil"
+        assert record["genre"] == "news"
+        assert record["channel"] == "Some Channel"
+        assert record["sheet_row"] == 2
+
+    def test_join_is_by_stem_so_a_differently_spelled_path_still_matches(self, audio_dir, tmp_path):
+        # Stage 0/1 record the path they downloaded to; stage2 resolves its
+        # own. Same file, two spellings -- the stem is what ties them.
+        upstream_path = tmp_path / "stage0_manifest.jsonl"
+        upstream_path.write_text(
+            json.dumps({"local_path": "/some/other/prefix/valid.wav", "genre": "drama"}) + "\n",
+            encoding="utf-8",
+        )
+        config = _config_for(tmp_path, upstream_manifest_path=str(upstream_path))
+
+        process(audio_dir, config, dry_run=True)
+
+        (record,) = _read_jsonl(Path(config["manifest_path"]))
+        assert record["genre"] == "drama"
+
+    def test_measured_fields_are_never_overridden_by_upstream(self, audio_dir, tmp_path):
+        upstream = self._upstream(tmp_path, audio_dir, duration_s=999.0, sample_rate=1, channels=99)
+        config = _config_for(tmp_path, upstream_manifest_path=upstream)
+
+        process(audio_dir, config, dry_run=True)
+
+        (record,) = _read_jsonl(Path(config["manifest_path"]))
+        assert record["duration_s"] == pytest.approx(1.0)
+        assert record["sample_rate"] == SAMPLE_RATE
+        assert record["channels"] == 1
+
+    def test_unset_upstream_leaves_behavior_unchanged(self, audio_dir, tmp_path):
+        config = _config_for(tmp_path)  # upstream_manifest_path defaults to None
+
+        process(audio_dir, config, dry_run=True)
+
+        (record,) = _read_jsonl(Path(config["manifest_path"]))
+        assert set(record) == {"local_path", "duration_s", "sample_rate", "channels", "rms_energy"}
+
+    def test_a_missing_upstream_manifest_is_a_warning_not_a_crash(self, audio_dir, tmp_path):
+        config = _config_for(tmp_path, upstream_manifest_path=str(tmp_path / "nope.jsonl"))
+
+        summary = process(audio_dir, config, dry_run=True)
+
+        assert summary["passed"] == 1

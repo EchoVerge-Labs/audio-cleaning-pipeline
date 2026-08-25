@@ -2,14 +2,22 @@
 
 Run with: streamlit run app/streamlit_app.py
 
-Takes either a Google Drive folder link (stage1 dedup -> stage2 -> stage3
--> stage4 -> stage5 -> stage6 -> stage7) or a zip of audio files (stage1
-is skipped -- its dedup keys off scraped Drive filenames, which a zip
-upload has no reason to follow -- straight into stage2 -> stage3 ->
-stage4 -> stage5 -> stage6 -> stage7). Each pipeline stage is shown live
-as pending, running, completed, skipped, or failed; stages 8-9 are
-visible but marked not-yet-implemented, and stage 10 is the human
-spot-check step, which this app doesn't automate.
+Takes one of three inputs:
+
+- the tracking spreadsheet (stage0 picks every row whose preprocess_check
+  is unset -> stage2 ... stage9 -> stage10 uploads each video's clips to
+  Pre Processed Data/<Language>/<Genre>/, appends a row per clip to
+  Pre-Processed-<Language>, and ticks the source row);
+- a Google Drive folder link (stage1 dedup -> stage2 ... stage9);
+- a zip of audio files (stage1 is skipped -- its dedup keys off scraped
+  Drive filenames, which a zip upload has no reason to follow -- straight
+  into stage2 ... stage9).
+
+Each pipeline stage is shown live as pending, running, completed, skipped,
+or failed. Stages that don't apply to the chosen input are shown skipped
+with the reason rather than hidden. The manual spot-check from CLAUDE.md
+is still a human step and belongs before stage 10's publish; this app
+doesn't automate it.
 
 Each implemented stage also gets a "Rerun" button so a later stage (e.g.
 stage4's segmentation config) can be re-tuned and re-run on its own,
@@ -33,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import streamlit as st
 
 from app.pipeline_runner import (
+    STAGE0_CONFIG_PATH,
     STAGE_BY_KEY,
     STAGES,
     PipelineError,
@@ -40,7 +49,9 @@ from app.pipeline_runner import (
     run_pipeline,
     run_single_stage,
     stage_rerun_ready,
+    stages_for,
 )
+from src.stage0_sheet_intake.sheet_intake import load_config as load_stage0_config
 
 st.set_page_config(page_title="Audio Cleaning Pipeline", page_icon="🎧", layout="centered")
 
@@ -50,7 +61,11 @@ st.caption("Clean scraped YouTube audio into a versioned corpus for self-supervi
 if "run_state" not in st.session_state:
     st.session_state.run_state = None
 
-LAST_IMPLEMENTED_STAGE = max((s for s in STAGES if s.implemented), key=lambda s: s.number)
+def _last_stage_for(input_kind: str):
+    """The final stage this input kind actually reaches -- what the
+    completion message names. A sheet run ends at stage 10's publish; a
+    drive or zip run ends at stage 9."""
+    return max(stages_for(input_kind), key=lambda s: s.number)
 
 
 def _pending_stage_status() -> dict:
@@ -102,10 +117,8 @@ def _sync_stage_status_from_disk(run_state: dict) -> None:
 
 
 def _stage_line(stage, status: dict) -> str:
-    if not stage.implemented and stage.number != 10:
+    if not stage.implemented:
         return f"🚧 **Stage {stage.number} — {stage.name}** (not yet implemented)  \n{stage.description}"
-    if stage.number == 10:
-        return f"🧑‍💻 **Stage {stage.number} — {stage.name}** (manual, outside this app)  \n{stage.description}"
 
     state = status["state"]
     if state == "running":
@@ -125,31 +138,127 @@ def _stage_line(stage, status: dict) -> str:
 
 # --- input area ---
 
-input_kind_label = st.radio("Input source", ["Google Drive folder", "Zip file upload"], horizontal=True)
-input_kind = "drive" if input_kind_label == "Google Drive folder" else "zip"
+INPUT_LABELS = {
+    "Tracking sheet": "sheet",
+    "Google Drive folder": "drive",
+    "Zip file upload": "zip",
+}
+
+input_kind_label = st.radio("Input source", list(INPUT_LABELS), horizontal=True)
+input_kind = INPUT_LABELS[input_kind_label]
 
 drive_folder_url = ""
 uploaded_zip = None
+sheet_tabs: list[str] = []
+allowed_genres: list[str] | None = None
+genre_max_rows: dict[str, int] | None = None
 
-if input_kind == "drive":
-    drive_folder_url = st.text_input(
-        "Google Drive folder URL", placeholder="https://drive.google.com/drive/folders/..."
-    )
-    creds_path = Path("secrets/drive_client_secret.json")
-    if not creds_path.exists():
+# All genre folder names that exist under Sinhala/ and Tamil/ in Drive.
+KNOWN_GENRES = [
+    "drama",
+    "education",
+    "interview",
+    "news",
+    "podcast_or_discussion",
+    "political_speech",
+    "vlog",
+]
+
+
+def _warn_missing_client_secret() -> None:
+    if not Path("secrets/drive_client_secret.json").exists():
         st.warning(
             "No OAuth client secret found at `secrets/drive_client_secret.json`. Create an OAuth "
             "client ID (Desktop app type) in Google Cloud Console and save it there before running -- "
             "the first run will open a browser tab for consent."
         )
+
+
+if input_kind == "sheet":
+    st.caption(
+        "Reads the spreadsheet configured in `configs/stage0.yaml`, takes every row whose "
+        "**preprocess_check** is still unset, and after cleaning uploads each video's clips to "
+        "`Pre Processed Data/<Language>/<Genre>/` — then appends one row per clip to "
+        "**Pre-Processed-<Language>** and ticks **preprocess_check** on the source row."
+    )
+    # Options come from configs/stage0.yaml's sheet_tabs rather than being
+    # hardcoded here, so adding a language to the corpus is still a config
+    # change. Free text stays allowed (accept_new_options) for a one-off
+    # tab that isn't in the config yet.
+    configured_tabs = [str(t) for t in (load_stage0_config(STAGE0_CONFIG_PATH).get("sheet_tabs") or [])]
+    sheet_tabs = st.multiselect(
+        "Tabs to read",
+        options=configured_tabs,
+        default=configured_tabs,
+        help=(
+            "Which language's tab this run takes rows from. Clearing the box reads every tab in the "
+            "spreadsheet, which also means the ones that aren't tracking sheets."
+        ),
+        accept_new_options=True,
+    )
+    # Genre filter — default = all genres selected (same behaviour as before).
+    # Deselect one or more to process only specific genres this run.
+    selected_genres = st.multiselect(
+        "Genres to process",
+        options=KNOWN_GENRES,
+        default=KNOWN_GENRES,
+        help=(
+            "Limit this run to specific genres. Only rows whose genre matches "
+            "a selected entry will be downloaded and cleaned. Rows with other genres "
+            "are skipped and logged to dropped.jsonl with reason 'genre_not_selected'. "
+            "Leave all selected to process every genre (the default)."
+        ),
+    )
+    # Pass None when everything is selected (no filtering needed) so the
+    # stage 0 fast-path (no filter object to build) is preserved.
+    allowed_genres = None if set(selected_genres) == set(KNOWN_GENRES) else selected_genres
+
+    # Per-genre row limits.
+    # Default is 1 per genre -- keeps the "safe thing is the easy thing"
+    # principle: a first run against a live sheet processes 1 row per genre,
+    # so a misconfigured genre or language shows up on a single video, not a
+    # hundred.
+    genres_to_show = selected_genres if selected_genres else KNOWN_GENRES
+    st.markdown("**Rows to process per genre this run**")
+    _genre_cols_per_row = 3
+    _genre_rows: dict[str, int] = {}
+    for _i in range(0, len(genres_to_show), _genre_cols_per_row):
+        _batch = genres_to_show[_i : _i + _genre_cols_per_row]
+        _cols = st.columns(_genre_cols_per_row)
+        for _j, _genre in enumerate(_batch):
+            _genre_rows[_genre] = _cols[_j].number_input(
+                _genre,
+                min_value=1,
+                value=1,
+                step=1,
+                key=f"genre_rows_{_genre}",
+                help=f"How many pending {_genre!r} rows to process this run.",
+            )
+    genre_max_rows = _genre_rows
+    _warn_missing_client_secret()
+elif input_kind == "drive":
+    drive_folder_url = st.text_input(
+        "Google Drive folder URL", placeholder="https://drive.google.com/drive/folders/..."
+    )
+    st.caption(
+        "Stage 10 (publish + sheet writeback) is skipped for folder runs: without a sheet row there's "
+        "no language/genre, so there's no folder to publish the clips into."
+    )
+    _warn_missing_client_secret()
 else:
     uploaded_zip = st.file_uploader("Zip file of audio", type=["zip"])
     st.caption(
         "Stage 1 (video-level dedup) is skipped for zip uploads, since it dedups by parsing "
-        "scraped Drive filenames -- processing starts at stage 2."
+        "scraped Drive filenames -- processing starts at stage 2. Stage 10 is skipped too, for the "
+        "same reason as a folder run."
     )
 
-can_run = bool(drive_folder_url) if input_kind == "drive" else uploaded_zip is not None
+if input_kind == "sheet":
+    can_run = True
+elif input_kind == "drive":
+    can_run = bool(drive_folder_url)
+else:
+    can_run = uploaded_zip is not None
 
 # --- run / refresh, right after the URL/upload area ---
 
@@ -180,7 +289,14 @@ if run_clicked:
         "drive_folder_url": drive_folder_url,
         "zip_path": zip_path,
         "dry_run": dry_run,
-        "configs": build_stage_configs(run_dir, drive_folder_url),
+        "configs": build_stage_configs(
+            run_dir,
+            drive_folder_url,
+            input_kind=input_kind,
+            sheet_tabs=sheet_tabs,
+            allowed_genres=allowed_genres,
+            genre_max_rows=genre_max_rows,
+        ),
         "stage_status": _pending_stage_status(),
         "last_message": None,
     }
@@ -237,6 +353,10 @@ if run_clicked:
                 drive_folder_url=drive_folder_url,
                 zip_path=zip_path,
                 dry_run=dry_run,
+                # The configs built when the run started already carry the
+                # sheet/tab/row-limit choices, so reuse them instead of
+                # rebuilding and risking a different set mid-run.
+                configs=run_state["configs"],
                 on_stage_start=mark_running,
                 on_stage_done=mark_done,
                 on_stage_skipped=mark_skipped,
@@ -246,9 +366,10 @@ if run_clicked:
         run_state["stage_status"][exc.stage_key] = {"state": "failed", "summary": None, "message": str(exc)}
         run_state["last_message"] = ("error", f"Pipeline stopped at stage {stage.number} ({stage.name}): {exc}")
     else:
+        last_stage = _last_stage_for(input_kind)
         run_state["last_message"] = (
             "success",
-            f"Pipeline completed through stage {LAST_IMPLEMENTED_STAGE.number}."
+            f"Pipeline completed through stage {last_stage.number} ({last_stage.name})."
             + (" (dry run — nothing was written)" if dry_run else ""),
         )
 

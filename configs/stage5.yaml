@@ -15,5 +15,19 @@ dropped_log_path: "data/logs/stage5_dropped.jsonl"
 min_speech_ratio: 0.5
 
 # inaSpeechSegmenter tuning, passed through to Segmenter().
-vad_engine: "smn"       # speech/music/noise (no gender split)
-detect_gender: false    # we only need the speech/music/noise split, not male/female
+vad_engine: "smn"       # speech/music/noise
+
+# On: speech spans come back labelled `male`/`female` instead of `speech`,
+# which is the only per-clip gender signal anywhere in this pipeline --
+# stage 10 renders it into the sheet's `speaker_gender` column. Costs an
+# extra CNN pass per clip; the speech/music/noise drop decision is
+# unaffected either way (SPEECH_LABELS counts male/female as speech).
+#
+# Turning it off is a valid choice, not a broken one: the gender fields
+# are then absent from the manifest and stage 10 falls back to whatever
+# the source sheet row says.
+#
+# NOTE: inaSpeechSegmenter's gender model was trained on French broadcast
+# media. It has not been validated on Sinhala or Tamil -- spot-check ~20
+# clips against the label before trusting it across the corpus.
+detect_gender: true

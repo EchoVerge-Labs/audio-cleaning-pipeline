@@ -2,7 +2,7 @@
 name = "audio-cleaning-pipeline"
 version = "0.1.0"
 description = "Sinhala/Tamil audio cleaning pipeline for self-supervised speech pretraining"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.13"
 dependencies = [
     "soundfile>=0.13",
     "numpy>=1.26",
@@ -20,7 +20,7 @@ dependencies = [
 # Imported lazily inside vad_backend.py/drive_client.py-style modules so
 # stage4's own logic (segmentation.py) and its tests stay importable
 # without this extra installed.
-torch = ["torchaudio", "silero-vad>=5.1"]
+torch = ["torch", "torchaudio", "silero-vad>=5.1"]
 
 # Stage 1's Google Drive listing/download. Imported lazily inside
 # drive_client.py so the module (and its tests, via a fake DriveClient)
@@ -38,14 +38,14 @@ gdrive = [
 inaseg = ["inaSpeechSegmenter>=0.7"]
 
 # Stage 6's VoxLingua107 language-id classifier (SpeechBrain, ECAPA-TDNN).
-# Needs the `torch` extra too: `uv pip install -e ".[langid,torch]"`.
+# Needs the `torch` extra too: `poetry install -E langid -E torch`.
 # Imported lazily inside langid_backend.py so stage6's own logic
 # (language_id.py) and its tests stay importable without this extra
 # installed.
 langid = ["speechbrain>=1.0"]
 
 # Stage 7's pyannote-audio speaker-diarization pipeline. Needs the `torch`
-# extra too: `uv pip install -e ".[diarize,torch]"`. Its pretrained
+# extra too: `poetry install -E diarize -E torch`. Its pretrained
 # pipelines are gated on the Hugging Face Hub -- accept the model's
 # license and set HF_TOKEN in the environment. Imported lazily inside
 # diarization_backend.py so stage7's own logic (speaker_diarization.py)
@@ -53,22 +53,55 @@ langid = ["speechbrain>=1.0"]
 diarize = ["pyannote-audio>=3.1"]
 
 # Streamlit frontend (app/streamlit_app.py). Needs gdrive too for the
-# Google Drive input path: `uv pip install -e ".[app,gdrive]"`.
+# Google Drive input path: `poetry install -E app -E gdrive`.
 app = ["streamlit>=1.30"]
 
-[dependency-groups]
-dev = [
-    "pytest>=8.0",
-]
+# Stage 9's DNSMOS quality scoring, via the `speechmos` package (a thin
+# ONNX Runtime wrapper around Microsoft's pretrained DNSMOS models -- no
+# torch/TensorFlow needed). speechmos 0.0.1.1's own metadata declares no
+# dependencies at all despite importing librosa/onnxruntime/requests
+# unconditionally -- pinned here explicitly so the extra actually works.
+# Imported lazily inside quality_backend.py so stage9's own logic
+# (quality_tag.py) and its tests stay importable without this extra
+# installed.
+quality = ["speechmos>=0.0.1", "librosa>=0.10", "onnxruntime>=1.16", "requests>=2.30"]
+
+# Dagster orchestration layer (src/orchestration/). Wraps stages 1-9 as
+# software-defined assets purely for run history/scheduling/observability
+# in the `dagster dev` UI -- it calls each stage's existing
+# load_config()/process() unchanged, same as the CLI and Streamlit
+# entrypoints. `dagster-webserver` gives you the UI; leave it out if you
+# only need `dagster asset materialize` headlessly.
+dagster = ["dagster>=1.8,<2.0", "dagster-webserver>=1.8,<2.0"]
+
+[tool.poetry]
+packages = [{ include = "src" }]
+
+# CPU-only PyTorch wheels -- avoids pulling several GB of nvidia-cu12-*
+# packages on a machine with no GPU. Only torch/torchaudio are pinned to
+# this source; silero-vad, speechbrain, and pyannote-audio all resolve
+# their own torch requirement against whatever version gets locked here.
+# If you have a CUDA GPU and want to use it, delete this source block and
+# the two `source = "pytorch-cpu"` lines below, then re-run `poetry lock`.
+[[tool.poetry.source]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+priority = "explicit"
+
+[tool.poetry.dependencies]
+torch = { version = "*", optional = true, source = "pytorch-cpu" }
+torchaudio = { version = "*", optional = true, source = "pytorch-cpu" }
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8.0"
 
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["src*"]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.dagster]
+module_name = "src.orchestration.definitions"

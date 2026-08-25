@@ -31,6 +31,13 @@ class InaSpeechMusicBackend:
     """Real inaSpeechSegmenter-backed implementation of SpeechMusicBackend."""
 
     def __init__(self, vad_engine: str = "smn", detect_gender: bool = False):
+        import os
+
+        # inaSpeechSegmenter 0.7.6 was built for Keras 2. Under Keras 3
+        # (bundled with TF >=2.16) its Sequential models fail with an
+        # input-shape mismatch.  Setting this env var before import forces
+        # TF to use the tf-keras compat package (Keras 2 API) instead.
+        os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
         from inaSpeechSegmenter import Segmenter
 
         self._segmenter = Segmenter(vad_engine=vad_engine, detect_gender=detect_gender)

@@ -1,0 +1,12 @@
+# Stage 9: quality tag
+#
+# Reads the stage8 manifest and runs a DNSMOS quality model over each
+# clip. TAG don't drop -- every clip is kept, annotated with quality_score
+# (an estimated overall perceptual-quality MOS, roughly 1-5). Downstream
+# training decides whether/how to use it (a hard filter, quality-weighted
+# sampling, etc.). Only technical failures (missing file, a scoring
+# crash) cause a drop.
+
+manifest_path: "data/manifests/stage8_manifest.jsonl"
+output_manifest_path: "data/manifests/stage9_manifest.jsonl"
+dropped_log_path: "data/logs/stage9_dropped.jsonl"

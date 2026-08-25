@@ -1,0 +1,250 @@
+# Stage 10: publish + sheet writeback
+#
+# Reads the stage 9 manifest, groups the surviving clips back by the source
+# video they were cut from, uploads each group into
+# Pre Processed Data/<Language>/<Genre>/<video>/ in Drive, then does the
+# two-part writeback: one row per clip appended to Pre-Processed-<Language>,
+# and preprocess_check ticked on the video's YouTube-<Language> row.
+#
+# The split exists because one video becomes many clips. The YouTube-* tabs
+# stay one row per video and only ever get ticked; every per-clip detail
+# (its own Drive link, duration, size, code-switching tags) lives on the
+# Pre-Processed-* row for that clip.
+#
+# Language and genre are read off the clip records (stage 0 stamped them
+# from the sheet; stage 2's upstream_manifest_path rejoined them after the
+# glob) -- never re-derived from the audio. A group that arrives without
+# them is logged and skipped, not guessed at.
+#
+# CLAUDE.md lists stage 10 as the manual spot-check step. That review still
+# belongs here, before this runs: this stage is the *promotion* half of it,
+# not a replacement for a human looking at ~20 clips per source.
+
+manifest_path: "data/manifests/stage9_manifest.jsonl"
+output_manifest_path: "data/manifests/stage10_manifest.jsonl"
+dropped_log_path: "data/logs/stage10_dropped.jsonl"
+
+# Same spreadsheet, credentials, and scopes as stage 0.
+spreadsheet_id: "1laVwuZHN3V8FcPX_6s3bo9lRAy34wnU0vyxuw9MzukM"
+credentials_path: "secrets/drive_client_secret.json"
+token_path: "secrets/drive_token.json"
+scopes:
+  - "https://www.googleapis.com/auth/drive"
+  - "https://www.googleapis.com/auth/spreadsheets"
+
+# Columns on the source (YouTube-*) tab. Only preprocess_check is written
+# now and it's the only one required; preprocess_drive_link is written when
+# the tab still has that column and skipped when it doesn't -- the per-clip
+# links moved to the Pre-Processed-* rows, and YouTube-Sinhala has already
+# dropped the column while YouTube-Tamil still carries it. The rest of the
+# mapping is inherited from stage 0's defaults. Matching ignores case,
+# spacing, and punctuation.
+columns:
+  preprocess_check: "preprocess_check"
+  preprocess_drive_link: "preprocess_drive_link"
+
+# The Drive folder that holds "Pre Processed Data" -- the same root the
+# scraping pipeline uploads raw audio into.
+drive_root_folder_id: "1OkOVRG-qiz88zgFFadfLSwjVvs_8NfBM"
+preprocessed_root_folder_name: "Pre Processed Data"
+
+# The language and genre levels are looked up, not created: a typo'd genre
+# should surface as an `unknown_genre` drop, not quietly add a folder to
+# the corpus tree. Flip these on only when deliberately adding a language
+# or genre to the corpus. The per-video folder below is always created --
+# that one is this stage's own output.
+create_missing_language_folders: false
+create_missing_genre_folders: false
+
+# Name of the per-video folder the clips land in. Fields available:
+# {raw_stem} (the scraped filename's stem -- far easier to match back to a
+# sheet row by eye), {source_video_id}, {language}, {genre}.
+clip_folder_name_template: "{raw_stem}"
+
+# Ship the group's manifest slice into the same Drive folder as the audio,
+# so a published folder is self-describing: without it the clips lose
+# everything stages 5-9 measured (speech_ratio, matrix_language, code_mix,
+# overlap_flag, quality_score) the moment the local run dir is cleaned up.
+upload_metadata_sidecar: true
+metadata_filename: "clips.jsonl"
+sidecar_dir: "data/processed/stage10_sidecars"
+
+# Don't re-upload clip names already sitting in the target folder, so a
+# rerun after a partial failure resumes instead of duplicating. (The
+# sidecar is replaced in place rather than skipped, so it always describes
+# the folder's full contents.)
+skip_existing_uploads: true
+
+# Write back to the spreadsheet at all. Turn off (or pass
+# --no-sheet-update) to publish to Drive while leaving the sheet alone.
+update_sheet: true
+
+# What gets written into preprocess_check. The column is free text holding
+# "Pending" until a video is done, so this is the string "Yes" rather than
+# a boolean; `true` would be right for a checkbox column.
+done_value: "Yes"
+
+# -- per-clip rows -----------------------------------------------------
+#
+# Append one row per clip to the language's Pre-Processed tab. Turn off to
+# publish to Drive and tick the source row without touching those tabs.
+update_clip_sheet: true
+
+# Language (as stage 0 stamped it) -> the tab its clip rows go to. Matched
+# leniently, so a `sinhala` key finds the `Sinhala` stage 0 wrote. A
+# language missing here still publishes and still gets ticked -- it just
+# logs that no clip rows were written, since withholding a finished upload
+# over a config gap helps nobody.
+clip_sheet_tabs:
+  Sinhala: "Pre-Processed-Sinhala"
+  Tamil: "Pre-Processed-Tamil"
+
+# Logical field -> its header in the Pre-Processed-* tabs. A field with no
+# column there is skipped: adding columns to the corpus sheet is a human
+# decision, not something this stage does on the fly.
+clip_columns:
+  source_id: "source_id"
+  source_url: "source_url"
+  language: "language"
+  title: "title"
+  genre: "genre"
+  speaking_style: "speaking_style"
+  speaker_count: "speaker_count"
+  speaker_gender: "speaker_gender"
+  acoustic_condition: "acoustic_condition"
+  language_formality: "language_formality"
+  accent_or_region: "accent_or_region"
+  code_switching: "code_switching"
+  duration_minutes: "duration_minutes"
+  uploaded_date: "uploaded_date"
+  name_in_drive: "name_in_drive"
+  size: "size"
+  stored_date: "stored_date"
+
+# Copied verbatim off the video's YouTube-* row. These describe the
+# *source*, so they stay true of every clip cut from it -- and the
+# pipeline has no way to measure them anyway. source_id is inherited on
+# purpose: every clip keeps its video's id, which is what makes "all clips
+# from this row" a lookup. Clip rows are told apart by clip_row_key below.
+clip_inherited_columns:
+  - source_id
+  - language
+  - title
+  - genre
+  - speaking_style
+  - speaker_count
+  - speaker_gender
+  - acoustic_condition
+  - language_formality
+  - accent_or_region
+  - code_switching
+  - uploaded_date
+
+# Measured for this clip by the run, overriding anything inherited under
+# the same name. code_switching appears in both lists deliberately: a clip
+# stage 6 tagged gets its own answer, one it didn't keeps the source row's.
+# Drop a name from this list to inherit that column instead.
+clip_derived_columns:
+  - source_url          # the clip's own Drive file link
+  - name_in_drive       # the clip filename
+  - duration_minutes    # stage 4's duration_s / 60
+  - size                # the clip file's size in bytes
+  - stored_date         # when this run published it
+  - code_switching      # stage 6's matrix + embedded languages
+  - speaker_gender      # stage 5's male/female speaking time
+  - speaker_count       # stage 7's distinct diarized speakers
+  - acoustic_condition  # stage 5's music_ratio + stage 9's dnsmos_bak
+
+# Filled by the pipeline ONLY when the source row left the cell blank --
+# the sheet's own value always wins. source_id is blank on ~80% of the
+# source rows, which would leave most clip rows with no join key back to
+# their video; the pipeline's source_video_id (a channel+title hash, and
+# the stem of every clip filename) is a working one.
+clip_fallback_columns:
+  - source_id
+
+# The column that tells two clip rows apart, and so decides what a rerun
+# treats as already written. The clip filename is unique per video by
+# construction, which is what lets a resumed run append only the rows that
+# didn't make it the first time.
+clip_row_key: "name_in_drive"
+
+# -- rendering measurements into the sheet's vocabulary ----------------
+#
+# Stages 5-9 record numbers (seconds, ratios, a MOS); the words below are
+# applied here and nowhere else. So a threshold you get wrong costs a
+# stage 10 rerun, never a re-run of DNSMOS or diarization over the corpus.
+#
+# A clip the relevant stage didn't measure leaves the column inherited
+# from the source row instead -- these never overwrite with a guess.
+
+# What code_switching says when stage 6 found no embedded language. The
+# Tamil tab already spells it this way in 41 rows; writing the bare matrix
+# language ("tamil") would read as an unfinished answer, not a negative.
+no_code_switching_value: "no_code_switching"
+
+# Stage 7's distinct-speaker count -> the sheet's wording. Any count not
+# listed here (3, 4, ...) gets speaker_count_other.
+speaker_count_labels:
+  1: "single"
+  2: "two"
+speaker_count_other: "multiple"
+
+# Stage 5's male/female speaking seconds -> the sheet's wording. "both"
+# only when the quieter gender holds at least mixed_gender_min_ratio of
+# the clip's speech, so one misclassified span in an otherwise
+# single-speaker clip doesn't relabel it.
+gender_labels:
+  male: "male"
+  female: "female"
+  both: "both"
+mixed_gender_min_ratio: 0.2
+
+# acoustic_condition, from stage 9's dnsmos_bak (background quality MOS,
+# ~1-5, higher = cleaner) and stage 5's music_ratio. Music wins when
+# present: a clip with music under the speech is described by that, not by
+# how quiet the music is.
+#
+# !! THE THRESHOLDS BELOW ARE UNCALIBRATED GUESSES. !!
+# They are plausible DNSMOS BAK values, not values measured on Sinhala or
+# Tamil YouTube audio. Calibrate them from a real run before publishing at
+# scale: after stage 9, look at the spread of dnsmos_bak in
+# data/manifests/stage9_manifest.jsonl, listen to a handful of clips at
+# each end, and put the boundaries where they actually fall. Re-rendering
+# afterwards is just a stage 10 rerun.
+acoustic_condition_thresholds:
+  studio_clean: 4.0            # dnsmos_bak >= 4.0
+  low_background_noise: 3.0    # dnsmos_bak >= 3.0
+acoustic_condition_noisy: "high_background_noise"   # anything below
+acoustic_condition_music: "background_music"
+music_ratio_threshold: 0.15    # stage 5 music_ratio at/above this wins
+
+# VoxLingua107 codes -> the spelling the sheet's code_switching column
+# uses, so stage 6's ("si", ["en"]) becomes "sinhala-english". An unmapped
+# code is written through as itself rather than dropped.
+language_code_names:
+  si: "sinhala"
+  ta: "tamil"
+  en: "english"
+  hi: "hindi"
+  ml: "malayalam"
+  kn: "kannada"
+  te: "telugu"
+  ur: "urdu"
+  ar: "arabic"
+
+# strftime pattern for a clip row's stored_date. Written with
+# USER_ENTERED, so Sheets parses it back into a real date and the column
+# keeps whatever format it already has. Set to null to leave the cell
+# blank. One timestamp is used for the whole run.
+clip_stored_date_format: "%Y-%m-%d %H:%M:%S"
+
+# Try IPv4 addresses before IPv6 when connecting to Google. Harmless on a
+# healthy network; essential on one that advertises IPv6 but can't route it
+# to Google, where every call otherwise burns the full IPv6 timeout (~95s
+# measured) before falling back -- long past the API client's own timeout,
+# so the stage fails with a bare "[WinError 10060] connection attempt
+# failed" that looks like an outage rather than a routing problem.
+# Hosts with no IPv4 address are unaffected. Set false if you'd rather fix
+# it at the OS level (see README Troubleshooting).
+prefer_ipv4: true
