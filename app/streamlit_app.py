@@ -262,15 +262,44 @@ else:
 
 # --- run / refresh, right after the URL/upload area ---
 
-run_col, refresh_col = st.columns(2)
+run_col, refresh_col, resume_col1, resume_col2 = st.columns([2, 2, 2, 2])
 run_clicked = run_col.button("▶️ Run pipeline", type="primary", disabled=not can_run, use_container_width=True)
 refresh_clicked = refresh_col.button(
     "🔄 Refresh", disabled=st.session_state.run_state is None, use_container_width=True
 )
+with resume_col1:
+    resume_id = st.text_input("Run ID", placeholder="e.g. 583ad96d", label_visibility="collapsed")
+with resume_col2:
+    resume_clicked = st.button("Resume Run", disabled=not resume_id, use_container_width=True)
 
 dry_run = st.checkbox(
     "Dry run", value=False, help="Preview what each stage would do without moving, downloading, or writing files."
 )
+
+if resume_clicked and resume_id:
+    run_dir = Path("data/runs") / resume_id
+    if not run_dir.exists():
+        st.error(f"Run directory {run_dir} not found")
+    else:
+        st.session_state.run_state = {
+            "run_id": resume_id,
+            "run_dir": run_dir,
+            "input_kind": input_kind,
+            "drive_folder_url": drive_folder_url,
+            "zip_path": run_dir / "upload.zip" if (run_dir / "upload.zip").exists() else None,
+            "dry_run": dry_run,
+            "configs": build_stage_configs(
+                run_dir,
+                drive_folder_url,
+                input_kind=input_kind,
+                sheet_tabs=sheet_tabs,
+                allowed_genres=allowed_genres,
+                genre_max_rows=genre_max_rows,
+            ),
+            "stage_status": _pending_stage_status(),
+            "last_message": ("success", f"Resumed run {resume_id}. Click Refresh to sync progress."),
+        }
+        st.rerun()
 
 if run_clicked:
     run_id = uuid.uuid4().hex[:8]
