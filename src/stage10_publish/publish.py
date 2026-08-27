@@ -509,8 +509,8 @@ def process(
     uploaded_clips = 0
     clip_rows_written = 0
 
-    with output_manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
-        "w", encoding="utf-8"
+    with output_manifest_path.open("w", encoding="utf-8", buffering=1) as manifest_f, dropped_log_path.open(
+        "w", encoding="utf-8", buffering=1
     ) as dropped_f:
 
         def log_dropped(group: ClipGroup, reason: str, **extra: Any) -> None:
