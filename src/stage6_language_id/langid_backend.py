@@ -79,6 +79,18 @@ class VoxLingua107Backend:
         extra = {"local_strategy": strategy} if strategy is not None else {}
         self._classifier = EncoderClassifier.from_hparams(source=source, savedir=savedir, **extra)
 
+        if self._torch.cuda.is_available():
+            device = self._torch.device("cuda")
+        elif self._torch.backends.mps.is_available():
+            device = self._torch.device("mps")
+        else:
+            device = self._torch.device("cpu")
+            
+        self._classifier = self._classifier.to(device)
+        # Manually set the device attribute because SpeechBrain models usually use this internally 
+        # (specifically EncoderClassifier uses it to place input tensors).
+        self._classifier.device = device
+
     def _load_audio(self, path: Path):
         """Read a local clip into the tensor `classify_batch` expects.
 

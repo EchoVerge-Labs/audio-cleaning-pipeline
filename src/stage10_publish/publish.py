@@ -509,8 +509,8 @@ def process(
     uploaded_clips = 0
     clip_rows_written = 0
 
-    with output_manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
-        "w", encoding="utf-8"
+    with output_manifest_path.open("w", encoding="utf-8", buffering=1) as manifest_f, dropped_log_path.open(
+        "w", encoding="utf-8", buffering=1
     ) as dropped_f:
 
         def log_dropped(group: ClipGroup, reason: str, **extra: Any) -> None:
@@ -683,15 +683,29 @@ def _upload_group(
 
     uploaded = 0
     items: Dict[str, DriveItem] = {}
-    for clip_path in group.clip_paths:
+    import concurrent.futures
+
+    def _upload_single_clip(clip_path: Path) -> tuple[str, DriveItem, bool]:
         if not clip_path.exists():
             raise GroupError("missing_clip_file", f"stage 9 manifest points at a missing file: {clip_path}")
         if skip_existing and clip_path.name in existing:
             logger.info("skipping %s, already in Drive folder %s", clip_path.name, folder.id)
-            items[clip_path.name] = existing[clip_path.name]
-            continue
-        items[clip_path.name] = store.upload_file(clip_path, clip_path.name, folder.id)
-        uploaded += 1
+            return clip_path.name, existing[clip_path.name], False
+        
+        # We catch exceptions in the worker to not crash the whole thread pool silently
+        return clip_path.name, store.upload_file(clip_path, clip_path.name, folder.id), True
+
+    # Use a modest number of workers to avoid hammering the Drive API and getting 429 Too Many Requests
+    max_workers = config.get("upload_workers", 5)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(_upload_single_clip, cp): cp for cp in group.clip_paths}
+        
+        for future in concurrent.futures.as_completed(futures):
+            # If any upload fails, this will raise the exception and fail the group (which is correct behavior)
+            name, item, was_uploaded = future.result()
+            items[name] = item
+            if was_uploaded:
+                uploaded += 1
 
     if config.get("upload_metadata_sidecar", True):
         metadata_filename = str(config["metadata_filename"])

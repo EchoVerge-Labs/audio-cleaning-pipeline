@@ -42,6 +42,19 @@ class QualityBackend(Protocol):
 class DNSMOSBackend:
     """Real DNSMOS (via the `speechmos` package)-backed implementation of QualityBackend."""
 
+    def __init__(self):
+        # Force onnxruntime to prioritize GPU providers, as speechmos doesn't 
+        # expose a way to pass the `providers` argument to InferenceSession.
+        import onnxruntime as ort
+        self._original_init = ort.InferenceSession.__init__
+        
+        def _gpu_init(_self, path_or_bytes, sess_options=None, providers=None, provider_options=None, **kwargs):
+            if providers is None:
+                providers = ['CUDAExecutionProvider', 'CoreMLExecutionProvider', 'CPUExecutionProvider']
+            self._original_init(_self, path_or_bytes, sess_options=sess_options, providers=providers, provider_options=provider_options, **kwargs)
+            
+        ort.InferenceSession.__init__ = _gpu_init
+
     def score(self, path: Path, sample_rate: int) -> Dict[str, float]:
         from speechmos import dnsmos
 
