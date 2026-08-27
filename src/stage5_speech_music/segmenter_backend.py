@@ -38,6 +38,15 @@ class InaSpeechMusicBackend:
         # input-shape mismatch.  Setting this env var before import forces
         # TF to use the tf-keras compat package (Keras 2 API) instead.
         os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+
+        # inaSpeechSegmenter calls `numpy.lib.pad()` which was removed in
+        # NumPy 2.0 (it was always just an alias for `numpy.pad`).  Shim it
+        # back in before the import so the library works without downgrading.
+        import numpy as _np
+
+        if not hasattr(_np.lib, "pad"):
+            _np.lib.pad = _np.pad  # type: ignore[attr-defined]
+
         from inaSpeechSegmenter import Segmenter
 
         self._segmenter = Segmenter(vad_engine=vad_engine, detect_gender=detect_gender)
