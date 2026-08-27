@@ -202,14 +202,30 @@ class GoogleDriveStore:
     """Real Drive API-backed implementation of DriveStore."""
 
     def __init__(self, credentials_path: Path, token_path: Path, scopes: List[str]):
-        from src.integrations.google_auth import build_service
-
-        self._service = build_service("drive", "v3", credentials_path, token_path, scopes)
+        self._credentials_path = credentials_path
+        self._token_path = token_path
+        self._scopes = scopes
+        
         # Folder lookups repeat constantly across rows of one run (every
         # Tamil/news row resolves the same two folders), and folders are
         # only ever created by this process, so caching them is safe
         # within a run and saves a Drive round trip per row.
         self._folder_cache: Dict[tuple, DriveItem] = {}
+        
+        import threading
+        self._local = threading.local()
+
+    @property
+    def _service(self):
+        """Lazy, thread-local Google API service.
+        
+        The underlying httplib2.Http object is strictly not thread-safe and 
+        will cause segmentation faults or SSL corruption if shared across threads.
+        """
+        if not hasattr(self._local, "service"):
+            from src.integrations.google_auth import build_service
+            self._local.service = build_service("drive", "v3", self._credentials_path, self._token_path, self._scopes)
+        return self._local.service
 
     @staticmethod
     def _query_value(value: str) -> str:
