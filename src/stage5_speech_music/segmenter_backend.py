@@ -48,6 +48,17 @@ class InaSpeechMusicBackend:
             _np.lib.pad = _np.pad  # type: ignore[attr-defined]
 
         from inaSpeechSegmenter import Segmenter
+        
+        # Configure TensorFlow to use GPU memory growth if a GPU is available.
+        # Note: On Apple Silicon, this requires `tensorflow-metal` to be installed.
+        import tensorflow as tf
+        gpus = tf.config.list_physical_devices('GPU')
+        if gpus:
+            try:
+                for gpu in gpus:
+                    tf.config.experimental.set_memory_growth(gpu, True)
+            except RuntimeError:
+                pass
 
         self._segmenter = Segmenter(vad_engine=vad_engine, detect_gender=detect_gender)
 
