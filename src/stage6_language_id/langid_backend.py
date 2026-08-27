@@ -51,6 +51,8 @@ class VoxLingua107Backend:
         self,
         source: str = "speechbrain/lang-id-voxlingua107-ecapa",
         savedir: str = "pretrained_models/lang-id-voxlingua107-ecapa",
+        device: str = "cpu",
+        empty_cache_every: int = 50,
     ):
         import torch
         from speechbrain.inference.classifiers import EncoderClassifier
@@ -67,6 +69,11 @@ class VoxLingua107Backend:
         evict_unloadable_module_proxies()
 
         self._torch = torch
+        # Variable-length inputs fragment the CUDA caching allocator; handing
+        # the cached blocks back every N clips keeps VRAM bounded. Cheap
+        # (one device sync) next to the model call itself.
+        self._empty_cache_every = empty_cache_every if str(device).startswith("cuda") else 0
+        self._calls = 0
         # local_strategy=COPY because SpeechBrain's default is SYMLINK, and
         # creating a symlink on Windows needs either Developer Mode or an
         # elevated process. Without it, fetching the model dies with
@@ -77,7 +84,12 @@ class VoxLingua107Backend:
         # everywhere.
         strategy = _local_strategy()
         extra = {"local_strategy": strategy} if strategy is not None else {}
-        self._classifier = EncoderClassifier.from_hparams(source=source, savedir=savedir, **extra)
+        # run_opts is how SpeechBrain places the modules; _load_audio then
+        # follows self._classifier.device, so the input tensor lands on the
+        # same device without a second config read.
+        self._classifier = EncoderClassifier.from_hparams(
+            source=source, savedir=savedir, run_opts={"device": device}, **extra
+        )
 
     def _load_audio(self, path: Path):
         """Read a local clip into the tensor `classify_batch` expects.
@@ -102,11 +114,22 @@ class VoxLingua107Backend:
 
     def classify(self, path: Path, top_k: int) -> List[Tuple[str, float]]:
         signal = self._load_audio(path)
-        out_prob, _score, _index, _text_lab = self._classifier.classify_batch(signal.unsqueeze(0))
+        # inference_mode is not optional on a GPU: SpeechBrain's
+        # classify_batch (unlike pyannote's Inference) wraps nothing, so
+        # every call builds an autograd graph. On CPU that is merely
+        # wasteful; on a 6 GB card the activations accumulate until VRAM
+        # saturates and the driver fails the context with an illegal
+        # memory access -- after which *every* later clip fails too.
+        with self._torch.inference_mode():
+            out_prob, _score, _index, _text_lab = self._classifier.classify_batch(signal.unsqueeze(0))
         # classify_batch's out_prob is log-softmax output (the VoxLingua107
         # classifier head is trained with NLLLoss), not raw probabilities --
         # exponentiate before comparing against min_confidence/
         # embedded_language_ratio, both of which are genuine [0, 1] fractions.
+        self._calls += 1
+        if self._empty_cache_every and self._calls % self._empty_cache_every == 0:
+            self._torch.cuda.empty_cache()
+
         probs = out_prob.exp().squeeze(0)
         k = min(top_k, probs.shape[-1])
         top_probs, top_indices = self._torch.topk(probs, k)

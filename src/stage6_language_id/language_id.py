@@ -24,6 +24,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
+from src.device import is_device_failure, resolve_device
+
 from .langid_backend import LanguageIdBackend, VoxLingua107Backend
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # VoxLingua107 SpeechBrain model source + local cache dir.
     "model_source": "speechbrain/lang-id-voxlingua107-ecapa",
     "model_savedir": "pretrained_models/lang-id-voxlingua107-ecapa",
+    # Torch device for the model: "auto" (GPU when this box has one, else
+    # CPU), "cpu", or "cuda"/"cuda:N" to pin one explicitly.
+    "device": "auto",
 }
 
 STAGE_NAME = "stage6_language_id"
@@ -121,7 +126,11 @@ def process(
     dropped_log_path.parent.mkdir(parents=True, exist_ok=True)
 
     if langid_backend is None:
-        langid_backend = VoxLingua107Backend(source=config["model_source"], savedir=config["model_savedir"])
+        langid_backend = VoxLingua107Backend(
+            source=config["model_source"],
+            savedir=config["model_savedir"],
+            device=resolve_device(config.get("device")),
+        )
 
     records = _read_manifest(manifest_path)
     passed = 0
@@ -145,6 +154,8 @@ def process(
             try:
                 scores = langid_backend.classify(src, top_k=top_k)
             except Exception as exc:
+                if is_device_failure(exc):
+                    raise
                 log_dropped(str(src), "classification_failed")
                 logger.warning("language classification failed for %s: %s", src, exc)
                 continue

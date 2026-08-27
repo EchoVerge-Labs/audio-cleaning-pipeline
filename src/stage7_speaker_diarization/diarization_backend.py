@@ -50,6 +50,7 @@ class PyannoteDiarizationBackend:
         self,
         model_source: str = "pyannote/speaker-diarization-3.1",
         hf_token_path: Path = Path("secrets/huggingface_secret.json"),
+        device: str = "cpu",
     ):
         # pyannote's import walks sys.modules (via inspect.getmodule),
         # which crashes on the lazy proxies SpeechBrain leaves behind if
@@ -75,6 +76,13 @@ class PyannoteDiarizationBackend:
         # use_auth_token to token (following huggingface_hub's own
         # deprecation of use_auth_token).
         self._pipeline = Pipeline.from_pretrained(model_source, token=_load_hf_token(Path(hf_token_path)))
+
+        # Pipeline.to() moves every model in the pipeline (segmentation +
+        # embedding); _load_audio keeps handing it CPU tensors, which
+        # pyannote transfers itself.
+        import torch
+
+        self._pipeline.to(torch.device(device))
 
     def _load_audio(self, path: Path) -> dict:
         """Read a clip into the in-memory form pyannote accepts.
