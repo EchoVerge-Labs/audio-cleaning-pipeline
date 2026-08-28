@@ -162,53 +162,72 @@ def process(
     passed = 0
     dropped = 0
 
-    def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
-        nonlocal dropped
-        dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
-        dropped += 1
-
     with output_manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
         "w", encoding="utf-8"
     ) as dropped_f:
-        for record in records:
+        import concurrent.futures
+        import threading
+        lock = threading.Lock()
+
+        def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
+            # Assumes caller holds lock
+            dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
+
+        def process_single_record(record: Dict[str, Any]) -> None:
+            nonlocal passed, dropped
             src = Path(record["local_path"])
 
             if not src.exists():
-                log_dropped(str(src), "missing_file")
-                continue
+                with lock:
+                    log_dropped(str(src), "missing_file")
+                    dropped += 1
+                return
 
             try:
+                # Thread-safe TensorFlow inference
                 spans = segmenter_backend.segment(src)
             except Exception as exc:
-                import traceback
-                with open("data/logs/debug_traceback.txt", "a") as dbgf:
-                    dbgf.write(f"Failed {src}:\n")
-                    traceback.print_exc(file=dbgf)
-                log_dropped(str(src), "segmentation_failed")
-                logger.warning("speech/music segmentation failed for %s: %s", src, exc)
-                continue
+                with lock:
+                    import traceback
+                    with open("data/logs/debug_traceback.txt", "a") as dbgf:
+                        dbgf.write(f"Failed {src}:\n")
+                        traceback.print_exc(file=dbgf)
+                    log_dropped(str(src), "segmentation_failed")
+                    dropped += 1
+                    logger.warning("speech/music segmentation failed for %s: %s", src, exc)
+                return
 
             speech_ratio, durations = classify_speech_ratio(spans)
 
             if speech_ratio < min_speech_ratio:
                 reason = _dominant_non_speech_reason(durations)
-                log_dropped(
-                    str(src),
-                    reason,
-                    speech_ratio=round(speech_ratio, 4),
-                    durations={label: round(d, 3) for label, d in durations.items()},
-                )
-                continue
+                with lock:
+                    log_dropped(
+                        str(src),
+                        reason,
+                        speech_ratio=round(speech_ratio, 4),
+                        durations={label: round(d, 3) for label, d in durations.items()},
+                    )
+                    dropped += 1
+                return
 
             out_record = dict(record)
             out_record["speech_ratio"] = round(speech_ratio, 4)
             out_record.update(label_ratios(durations, {"music": "music_ratio", "noise": "noise_ratio"}))
             out_record.update(gender_durations(durations))
-            manifest_f.write(json.dumps(out_record) + "\n")
-            passed += 1
+            
+            with lock:
+                manifest_f.write(json.dumps(out_record) + "\n")
+                passed += 1
 
             if dry_run:
                 logger.info("[dry-run] would keep %s (speech_ratio=%.2f)", src, speech_ratio)
+
+        workers = config.get("workers", 5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(process_single_record, record) for record in records]
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
 
     logger.info("%s: %d passed, %d dropped, %d total", STAGE_NAME, passed, dropped, len(records))
     return {"passed": passed, "dropped": dropped, "total": passed + dropped}

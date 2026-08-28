@@ -127,44 +127,57 @@ def process(
     passed = 0
     dropped = 0
 
-    def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
-        nonlocal dropped
-        dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
-        dropped += 1
-
     with output_manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
         "w", encoding="utf-8"
     ) as dropped_f:
-        for record in records:
+        import concurrent.futures
+        import threading
+        lock = threading.Lock()
+
+        def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
+            # Assumes caller holds lock
+            dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
+
+        def process_single_record(record: Dict[str, Any]) -> None:
+            nonlocal passed, dropped
             src = Path(record["local_path"])
 
             if not src.exists():
-                log_dropped(str(src), "missing_file")
-                continue
+                with lock:
+                    log_dropped(str(src), "missing_file")
+                    dropped += 1
+                return
 
             try:
+                # Thread-safe PyTorch inference (SpeechBrain)
                 scores = langid_backend.classify(src, top_k=top_k)
             except Exception as exc:
-                log_dropped(str(src), "classification_failed")
-                logger.warning("language classification failed for %s: %s", src, exc)
-                continue
+                with lock:
+                    log_dropped(str(src), "classification_failed")
+                    dropped += 1
+                    logger.warning("language classification failed for %s: %s", src, exc)
+                return
 
             tags, reason = tag_from_scores(scores, target_languages, min_confidence, embedded_language_ratio)
 
             if tags is None:
                 top_lang, top_prob = scores[0] if scores else (None, None)
-                log_dropped(
-                    str(src),
-                    reason,
-                    detected_language=top_lang,
-                    confidence=round(top_prob, 4) if top_prob is not None else None,
-                )
-                continue
+                with lock:
+                    log_dropped(
+                        str(src),
+                        reason,
+                        detected_language=top_lang,
+                        confidence=round(top_prob, 4) if top_prob is not None else None,
+                    )
+                    dropped += 1
+                return
 
             out_record = dict(record)
             out_record.update(tags)
-            manifest_f.write(json.dumps(out_record) + "\n")
-            passed += 1
+            
+            with lock:
+                manifest_f.write(json.dumps(out_record) + "\n")
+                passed += 1
 
             if dry_run:
                 logger.info(
@@ -173,6 +186,13 @@ def process(
                     tags["matrix_language"],
                     tags["code_mix"],
                 )
+
+        workers = config.get("workers", 5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(process_single_record, record) for record in records]
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
 
     logger.info("%s: %d passed, %d dropped, %d total", STAGE_NAME, passed, dropped, len(records))
     return {"passed": passed, "dropped": dropped, "total": passed + dropped}

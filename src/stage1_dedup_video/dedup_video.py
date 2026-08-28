@@ -84,23 +84,38 @@ def process(config: Dict[str, Any], dry_run: bool = False, drive_client: Optiona
     with manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
         "w", encoding="utf-8"
     ) as dropped_f:
-        for drive_file in files:
+        import concurrent.futures
+        import threading
+        lock = threading.Lock()
+
+        def _log_dropped(file_id: str, file_name: str, reason: str, **extra: Any) -> None:
+            # We assume the caller holds `lock`
+            dropped_f.write(
+                json.dumps(
+                    {"drive_file_id": file_id, "file_name": file_name, "reason": reason, "stage": STAGE_NAME, **extra}
+                )
+                + "\n"
+            )
+
+        def process_single_file(drive_file: Any) -> None:
+            nonlocal passed, dropped, seen
+
             try:
                 parsed = parse_filename(drive_file.name)
             except FilenameParseError as exc:
-                _log_dropped(dropped_f, drive_file.id, drive_file.name, "unparseable_filename")
-                dropped += 1
-                logger.warning("unparseable filename %s: %s", drive_file.name, exc)
-                continue
+                with lock:
+                    _log_dropped(drive_file.id, drive_file.name, "unparseable_filename")
+                    dropped += 1
+                    logger.warning("unparseable filename %s: %s", drive_file.name, exc)
+                return
 
             source_video_id = compute_source_video_id(parsed.channel, parsed.title)
 
-            if source_video_id in seen:
-                _log_dropped(
-                    dropped_f, drive_file.id, drive_file.name, "duplicate_video", duplicate_of=seen[source_video_id]
-                )
-                dropped += 1
-                continue
+            with lock:
+                if source_video_id in seen:
+                    _log_dropped(drive_file.id, drive_file.name, "duplicate_video", duplicate_of=seen[source_video_id])
+                    dropped += 1
+                    return
 
             suffix = Path(drive_file.name).suffix.lower()
             dest = output_dir / f"{source_video_id}{suffix}"
@@ -111,24 +126,41 @@ def process(config: Dict[str, Any], dry_run: bool = False, drive_client: Optiona
                 try:
                     drive_client.download_file(drive_file.id, dest)
                 except DriveError as exc:
-                    _log_dropped(dropped_f, drive_file.id, drive_file.name, "download_failed")
-                    dropped += 1
-                    logger.warning("download failed for %s: %s", drive_file.name, exc)
-                    continue
+                    with lock:
+                        _log_dropped(drive_file.id, drive_file.name, "download_failed")
+                        dropped += 1
+                        logger.warning("download failed for %s: %s", drive_file.name, exc)
+                    return
                 dest = dest.resolve()
 
-            seen[source_video_id] = drive_file.name
-            record = {
-                "local_path": str(dest),
-                "source_video_id": source_video_id,
-                "channel": parsed.channel,
-                "title": parsed.title,
-                "upload_date": parsed.upload_date,
-                "license": default_license,
-                "drive_file_id": drive_file.id,
-            }
-            manifest_f.write(json.dumps(record) + "\n")
-            passed += 1
+            with lock:
+                if source_video_id in seen:
+                    # In case another thread pushed a duplicate while we were downloading
+                    if not dry_run and dest.exists():
+                        dest.unlink()
+                    _log_dropped(drive_file.id, drive_file.name, "duplicate_video", duplicate_of=seen[source_video_id])
+                    dropped += 1
+                    return
+                    
+                seen[source_video_id] = drive_file.name
+                record = {
+                    "local_path": str(dest),
+                    "source_video_id": source_video_id,
+                    "channel": parsed.channel,
+                    "title": parsed.title,
+                    "upload_date": parsed.upload_date,
+                    "license": default_license,
+                    "drive_file_id": drive_file.id,
+                }
+                manifest_f.write(json.dumps(record) + "\n")
+                passed += 1
+
+        workers = config.get("workers", 5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(process_single_file, drive_file) for drive_file in files]
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
 
     logger.info("%s: %d passed, %d dropped, %d total", STAGE_NAME, passed, dropped, len(files))
     return {"passed": passed, "dropped": dropped, "total": len(files)}

@@ -78,40 +78,46 @@ def process(
     passed = 0
     dropped = 0
 
-    def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
-        nonlocal dropped
-        dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
-        dropped += 1
-
     with output_manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
         "w", encoding="utf-8"
     ) as dropped_f:
-        for record in records:
+        import concurrent.futures
+        import threading
+        lock = threading.Lock()
+
+        def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
+            # Assumes caller holds lock
+            dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
+
+        def process_single_record(record: Dict[str, Any]) -> None:
+            nonlocal passed, dropped
             src = Path(record["local_path"])
 
             if not src.exists():
-                log_dropped(str(src), "missing_file")
-                continue
+                with lock:
+                    log_dropped(str(src), "missing_file")
+                    dropped += 1
+                return
 
             try:
+                # Thread-safe ONNX inference
                 scores = quality_backend.score(src, int(record.get("sample_rate", 16000)))
             except Exception as exc:
-                log_dropped(str(src), "scoring_failed")
-                logger.warning("quality scoring failed for %s: %s", src, exc)
-                continue
+                with lock:
+                    log_dropped(str(src), "scoring_failed")
+                    dropped += 1
+                    logger.warning("quality scoring failed for %s: %s", src, exc)
+                return
 
             out_record = dict(record)
-            # `quality_score` stays the overall MOS, unchanged -- it's the
-            # field CLAUDE.md's per-clip schema names and everything
-            # downstream already reads. The other three are recorded
-            # alongside it rather than discarded; `dnsmos_bak` is what
-            # stage 10 turns into `acoustic_condition`.
             out_record["quality_score"] = round(float(scores["ovrl"]), 4)
             for name in ("sig", "bak", "p808"):
                 if name in scores:
                     out_record[f"dnsmos_{name}"] = round(float(scores[name]), 4)
-            manifest_f.write(json.dumps(out_record) + "\n")
-            passed += 1
+            
+            with lock:
+                manifest_f.write(json.dumps(out_record) + "\n")
+                passed += 1
 
             if dry_run:
                 logger.info(
@@ -120,6 +126,13 @@ def process(
                     out_record["quality_score"],
                     out_record.get("dnsmos_bak", "n/a"),
                 )
+
+        workers = config.get("workers", 5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(process_single_record, record) for record in records]
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
 
     logger.info("%s: %d passed, %d dropped, %d total", STAGE_NAME, passed, dropped, len(records))
     return {"passed": passed, "dropped": dropped, "total": passed + dropped}

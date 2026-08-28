@@ -109,37 +109,50 @@ def process(
     passed = 0
     dropped = 0
 
-    def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
-        nonlocal dropped
-        dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
-        dropped += 1
-
     with output_manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
         "w", encoding="utf-8"
     ) as dropped_f:
-        for record in records:
+        import concurrent.futures
+        import threading
+        lock = threading.Lock()
+
+        def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
+            # Assumes caller holds lock
+            dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
+
+        def process_single_record(record: Dict[str, Any]) -> None:
+            nonlocal passed, dropped
             src = Path(record["local_path"])
 
             if not src.exists():
-                log_dropped(str(src), "missing_file")
-                continue
+                with lock:
+                    log_dropped(str(src), "missing_file")
+                    dropped += 1
+                return
 
             audio, sample_rate = sf.read(str(src), dtype="float32", always_2d=False)
 
             if sample_rate not in SUPPORTED_SAMPLE_RATES:
-                log_dropped(str(src), "unsupported_sample_rate", sample_rate=sample_rate)
-                continue
+                with lock:
+                    log_dropped(str(src), "unsupported_sample_rate", sample_rate=sample_rate)
+                    dropped += 1
+                return
 
             try:
+                # Thread-safe PyTorch inference
                 speech_spans = vad_backend.get_speech_timestamps(audio, sample_rate)
             except Exception as exc:
-                log_dropped(str(src), "vad_failed")
-                logger.warning("VAD failed for %s: %s", src, exc)
-                continue
+                with lock:
+                    log_dropped(str(src), "vad_failed")
+                    dropped += 1
+                    logger.warning("VAD failed for %s: %s", src, exc)
+                return
 
             if not speech_spans:
-                log_dropped(str(src), "no_speech_detected")
-                continue
+                with lock:
+                    log_dropped(str(src), "no_speech_detected")
+                    dropped += 1
+                return
 
             audio_duration_s = len(audio) / sample_rate
             clips, dropped_short_spans = pack_segments(
@@ -155,10 +168,17 @@ def process(
                 max_edge_silence_ms,
             )
 
-            for span_start, span_end in dropped_short_spans:
-                log_dropped(str(src), "segment_too_short", start_s=round(span_start, 3), end_s=round(span_end, 3))
+            with lock:
+                for span_start, span_end in dropped_short_spans:
+                    log_dropped(str(src), "segment_too_short", start_s=round(span_start, 3), end_s=round(span_end, 3))
+                    dropped += 1
 
             stem = src.stem
+            
+            # Write clips safely
+            local_passed = 0
+            records_to_write = []
+            
             for i, clip in enumerate(clips):
                 if clip.short_flag:
                     logger.info(
@@ -200,8 +220,20 @@ def process(
                         "short_flag": clip.short_flag,
                     }
                 )
-                manifest_f.write(json.dumps(out_record) + "\n")
-                passed += 1
+                records_to_write.append(out_record)
+                local_passed += 1
+                
+            with lock:
+                for out_record in records_to_write:
+                    manifest_f.write(json.dumps(out_record) + "\n")
+                passed += local_passed
+
+        workers = config.get("workers", 5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(process_single_record, record) for record in records]
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
 
     logger.info("%s: %d clips passed, %d dropped, %d input files", STAGE_NAME, passed, dropped, len(records))
     return {"passed": passed, "dropped": dropped, "total": passed + dropped, "total_files": len(records)}

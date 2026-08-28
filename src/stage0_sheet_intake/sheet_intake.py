@@ -455,7 +455,13 @@ def process(
         "w", encoding="utf-8"
     ) as dropped_f:
 
+        import concurrent.futures
+        import threading
+        
+        lock = threading.Lock()
+
         def log_dropped(row: SheetRow, reason: str, **extra: Any) -> None:
+            # We assume the caller holds `lock` when calling log_dropped
             dropped_f.write(
                 json.dumps(
                     {
@@ -469,89 +475,75 @@ def process(
                 + "\n"
             )
 
-        for row, resolved in pending:
-            # Global emergency cap (still respected if set, but now secondary
-            # to per-genre limits which are the primary UI control).
-            if max_rows is not None and passed >= int(max_rows):
-                logger.info("reached global max_rows=%s, stopping", max_rows)
-                break
+        def process_single_row(row: SheetRow, resolved: Dict[str, str]) -> None:
+            nonlocal passed, dropped, passed_per_genre, seen
+            
+            with lock:
+                if max_rows is not None and passed >= int(max_rows):
+                    return
 
             try:
                 item = build_work_item(row, resolved, config)
             except RowError as exc:
-                log_dropped(row, exc.reason, detail=str(exc))
-                dropped += 1
-                logger.warning("row %d of %r dropped (%s): %s", row.row_number, row.tab, exc.reason, exc)
-                continue
-
-            # Genre filter: skip rows whose genre isn't in the allowed set.
-            # Logged so nothing disappears silently (CLAUDE.md convention).
-            if allowed_genres is not None and item.genre.strip().lower() not in allowed_genres:
-                log_dropped(row, "genre_not_selected", genre=item.genre, allowed=sorted(allowed_genres))
-                dropped += 1
-                logger.debug("row %d of %r skipped (genre %r not in allowed set)", row.row_number, row.tab, item.genre)
-                continue
-
-            # Per-genre row cap: skip this row if we've already hit the limit
-            # for its genre. Unlike the global max_rows, this is a continue
-            # (not a break) so other genres keep processing.
-            genre_key = item.genre.strip().lower()
-            if genre_max_rows is not None:
-                genre_limit = genre_max_rows.get(genre_key)
-                if genre_limit is not None and passed_per_genre.get(genre_key, 0) >= genre_limit:
-                    log_dropped(
-                        row,
-                        "genre_row_limit_reached",
-                        genre=item.genre,
-                        limit=genre_limit,
-                    )
+                with lock:
+                    log_dropped(row, exc.reason, detail=str(exc))
                     dropped += 1
-                    logger.debug(
-                        "row %d of %r skipped (genre %r hit limit of %d)",
-                        row.row_number, row.tab, item.genre, genre_limit,
-                    )
-                    continue
+                    logger.warning("row %d of %r dropped (%s): %s", row.row_number, row.tab, exc.reason, exc)
+                return
 
-            if dedup and item.source_video_id in seen:
-                log_dropped(row, "duplicate_video", duplicate_of=seen[item.source_video_id])
-                dropped += 1
-                continue
+            if allowed_genres is not None and item.genre.strip().lower() not in allowed_genres:
+                with lock:
+                    log_dropped(row, "genre_not_selected", genre=item.genre, allowed=sorted(allowed_genres))
+                    dropped += 1
+                    logger.debug("row %d of %r skipped (genre %r not in allowed set)", row.row_number, row.tab, item.genre)
+                return
+
+            genre_key = item.genre.strip().lower()
+            with lock:
+                if genre_max_rows is not None:
+                    genre_limit = genre_max_rows.get(genre_key)
+                    if genre_limit is not None and passed_per_genre.get(genre_key, 0) >= genre_limit:
+                        log_dropped(row, "genre_row_limit_reached", genre=item.genre, limit=genre_limit)
+                        dropped += 1
+                        logger.debug("row %d of %r skipped (genre %r hit limit of %d)", row.row_number, row.tab, item.genre, genre_limit)
+                        return
+
+                if dedup and item.source_video_id in seen:
+                    log_dropped(row, "duplicate_video", duplicate_of=seen[item.source_video_id])
+                    dropped += 1
+                    return
+                # Do not mark as seen yet, wait until successful download
 
             try:
                 if validate_target_folder:
                     item.genre_folder_id = resolve_genre_folder(drive_store, item, config)
             except RowError as exc:
-                log_dropped(row, exc.reason, detail=str(exc))
-                dropped += 1
-                logger.warning("row %d of %r dropped (%s): %s", row.row_number, row.tab, exc.reason, exc)
-                continue
+                with lock:
+                    log_dropped(row, exc.reason, detail=str(exc))
+                    dropped += 1
+                    logger.warning("row %d of %r dropped (%s): %s", row.row_number, row.tab, exc.reason, exc)
+                return
 
-            # The sheet's name_in_drive column can be blank or stale, so
-            # the extension that decides "is this audio we can process"
-            # comes from Drive itself when the row doesn't supply one.
             suffix = item.suffix
             if not suffix:
                 try:
                     drive_item = drive_store.get_item(item.drive_file_id)
                 except DriveError as exc:
-                    log_dropped(row, "drive_lookup_failed", detail=str(exc))
-                    dropped += 1
-                    continue
+                    with lock:
+                        log_dropped(row, "drive_lookup_failed", detail=str(exc))
+                        dropped += 1
+                    return
                 if not item.raw_name:
-                    # build_work_item defaulted raw_stem to the hex
-                    # source_video_id for want of a name; now that Drive
-                    # has told us the real one, use it -- it's what names
-                    # the published folder, and a readable name there is
-                    # the whole point.
                     item.raw_name = safe_filename(drive_item.name)
                     item.raw_stem = Path(item.raw_name).stem
                 suffix = Path(drive_item.name).suffix.lower()
                 item.suffix = suffix
 
             if suffix not in extensions:
-                log_dropped(row, "unsupported_extension", extension=suffix)
-                dropped += 1
-                continue
+                with lock:
+                    log_dropped(row, "unsupported_extension", extension=suffix)
+                    dropped += 1
+                return
 
             dest = output_dir / f"{item.source_video_id}{suffix}"
             if dry_run:
@@ -560,16 +552,39 @@ def process(
                 try:
                     drive_store.download_file(item.drive_file_id, dest)
                 except DriveError as exc:
-                    log_dropped(row, "download_failed", detail=str(exc))
-                    dropped += 1
-                    logger.warning("download failed for row %d of %r: %s", row.row_number, row.tab, exc)
-                    continue
+                    with lock:
+                        log_dropped(row, "download_failed", detail=str(exc))
+                        dropped += 1
+                        logger.warning("download failed for row %d of %r: %s", row.row_number, row.tab, exc)
+                    return
                 dest = dest.resolve()
 
-            seen[item.source_video_id] = item.raw_name or item.drive_file_id
-            manifest_f.write(json.dumps(work_item_record(item, dest, config)) + "\n")
-            passed += 1
-            passed_per_genre[genre_key] = passed_per_genre.get(genre_key, 0) + 1
+            with lock:
+                # Double-check limits before committing in case another thread pushed us over while downloading
+                if max_rows is not None and passed >= int(max_rows):
+                    if not dry_run and dest.exists():
+                        dest.unlink()
+                    return
+                if genre_max_rows is not None:
+                    genre_limit = genre_max_rows.get(genre_key)
+                    if genre_limit is not None and passed_per_genre.get(genre_key, 0) >= genre_limit:
+                        if not dry_run and dest.exists():
+                            dest.unlink()
+                        return
+                        
+                seen[item.source_video_id] = item.raw_name or item.drive_file_id
+                manifest_f.write(json.dumps(work_item_record(item, dest, config)) + "\n")
+                passed += 1
+                passed_per_genre[genre_key] = passed_per_genre.get(genre_key, 0) + 1
+
+        workers = config.get("workers", 5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(process_single_row, row, resolved) for row, resolved in pending]
+            # Ensure exceptions in workers are raised to crash the pipeline if appropriate
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
+
 
     logger.info("%s: %d passed, %d dropped, %d pending rows", STAGE_NAME, passed, dropped, len(pending))
     return {"passed": passed, "dropped": dropped, "total": len(pending)}
