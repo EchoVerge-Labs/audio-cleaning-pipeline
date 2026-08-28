@@ -5,12 +5,15 @@ required)."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import multiprocessing
 from pathlib import Path
 from typing import Dict, List, Tuple
 
 import pytest
 
+import src.stage5_speech_music.speech_music as speech_music
 from src.stage5_speech_music.speech_music import (
     DEFAULT_CONFIG,
     _dominant_non_speech_reason,
@@ -199,6 +202,39 @@ class TestProcess:
 
         assert summary == {"passed": 1, "dropped": 0, "total": 1}
         assert Path(config["output_manifest_path"]).exists()
+
+    def test_real_backend_workers_use_spawn_context(self, tmp_path, monkeypatch):
+        manifest_path = tmp_path / "manifests" / "stage4_manifest.jsonl"
+        _write_manifest(manifest_path, [])
+        config = _config_for(tmp_path)
+        spawn_context = multiprocessing.get_context("spawn")
+        captured = {}
+
+        def fail_if_parent_loads_backend(*args, **kwargs):
+            raise AssertionError("inaSpeechSegmenter must be initialized in worker processes only")
+
+        class FakeProcessPoolExecutor:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def submit(self, *args, **kwargs):
+                raise AssertionError("empty manifest should not submit work")
+
+        monkeypatch.setattr(speech_music, "InaSpeechMusicBackend", fail_if_parent_loads_backend)
+        monkeypatch.setattr(speech_music.multiprocessing, "get_context", lambda name: spawn_context)
+        monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", FakeProcessPoolExecutor)
+
+        summary = process(manifest_path, config, dry_run=False, segmenter_backend=None)
+
+        assert summary == {"passed": 0, "dropped": 0, "total": 0}
+        assert captured["mp_context"] is spawn_context
+        assert captured["initializer"] is speech_music._init_worker
 
 
 class TestLabelRatios:

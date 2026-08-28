@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import multiprocessing
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -218,14 +219,6 @@ def process(
     if not dry_run:
         output_dir.mkdir(parents=True, exist_ok=True)
 
-    if vad_backend is None:
-        vad_backend = SileroVadBackend(
-            threshold=config["vad_threshold"],
-            min_speech_duration_ms=config["min_speech_duration_ms"],
-            min_silence_duration_ms=int(soft_pause_ms),
-            speech_pad_ms=config["speech_pad_ms"],
-        )
-
     records = _read_manifest(manifest_path)
     passed = 0
     dropped = 0
@@ -233,38 +226,48 @@ def process(
     with output_manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
         "w", encoding="utf-8"
     ) as dropped_f:
-        import concurrent.futures
+        def handle_result(result: Dict[str, Any]) -> None:
+            nonlocal passed, dropped
 
-        # Start ProcessPoolExecutor instead of ThreadPoolExecutor
-        workers = config.get("workers", 5)
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=workers,
-            initializer=_init_worker,
-            initargs=(config, dry_run)
-        ) as executor:
-            futures = [executor.submit(_process_single_record, record) for record in records]
-            for future in concurrent.futures.as_completed(futures):
-                result = future.result()
-                
-                # Write dropped logs
-                for drop_event in result.get("dropped", []):
-                    drop_event["stage"] = STAGE_NAME
-                    dropped_f.write(json.dumps(drop_event) + "\n")
-                    dropped += 1
-                
-                # Forward logger messages from worker
-                if "error" in result:
-                    logger.warning("VAD failed for %s: %s", result["record"]["local_path"], result["error"])
-                for log in result.get("logs", []):
-                    if log["level"] == "INFO":
-                        logger.info(log["msg"])
-                    elif log["level"] == "WARNING":
-                        logger.warning(log["msg"])
-                
-                # Write passed records
-                for out_record in result.get("passed_records", []):
-                    manifest_f.write(json.dumps(out_record) + "\n")
-                    passed += 1
+            for drop_event in result.get("dropped", []):
+                drop_event["stage"] = STAGE_NAME
+                dropped_f.write(json.dumps(drop_event) + "\n")
+                dropped += 1
+
+            if "error" in result:
+                logger.warning("VAD failed for %s: %s", result["record"]["local_path"], result["error"])
+            for log in result.get("logs", []):
+                if log["level"] == "INFO":
+                    logger.info(log["msg"])
+                elif log["level"] == "WARNING":
+                    logger.warning(log["msg"])
+
+            for out_record in result.get("passed_records", []):
+                manifest_f.write(json.dumps(out_record) + "\n")
+                passed += 1
+
+        if vad_backend is not None:
+            global _worker_vad_backend, _worker_config, _worker_dry_run
+            _worker_vad_backend = vad_backend
+            _worker_config = config
+            _worker_dry_run = dry_run
+
+            for record in records:
+                handle_result(_process_single_record(record))
+        else:
+            import concurrent.futures
+
+            workers = config.get("workers", 5)
+            spawn_context = multiprocessing.get_context("spawn")
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=spawn_context,
+                initializer=_init_worker,
+                initargs=(config, dry_run),
+            ) as executor:
+                futures = [executor.submit(_process_single_record, record) for record in records]
+                for future in concurrent.futures.as_completed(futures):
+                    handle_result(future.result())
 
 
     logger.info("%s: %d clips passed, %d dropped, %d input files", STAGE_NAME, passed, dropped, len(records))
