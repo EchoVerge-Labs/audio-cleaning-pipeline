@@ -50,6 +50,64 @@ def _read_manifest(manifest_path: Path) -> List[Dict[str, Any]]:
     return records
 
 
+# Module-level variables for the worker process to hold its ONNX backend instance
+_worker_quality_backend: Optional[QualityBackend] = None
+_worker_config: Dict[str, Any] = {}
+_worker_dry_run: bool = False
+
+def _init_worker(config: Dict[str, Any], dry_run: bool) -> None:
+    """Initialize the global quality backend for this worker process."""
+    global _worker_quality_backend, _worker_config, _worker_dry_run
+    _worker_config = config
+    _worker_dry_run = dry_run
+    
+    # Initialize the model on this specific process
+    _worker_quality_backend = DNSMOSBackend()
+
+def _process_single_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Process a single record. Returns a dict with results to be handled by the main process."""
+    global _worker_quality_backend, _worker_config, _worker_dry_run
+    src = Path(record["local_path"])
+    
+    result: Dict[str, Any] = {
+        "record": record,
+        "dropped": [],
+        "passed_records": [],
+        "logs": [],
+    }
+
+    if not src.exists():
+        result["dropped"].append({"local_path": str(src), "reason": "missing_file"})
+        return result
+
+    try:
+        if _worker_quality_backend is None:
+            raise RuntimeError("Quality backend not initialized in worker")
+        scores = _worker_quality_backend.score(src, int(record.get("sample_rate", 16000)))
+    except Exception as exc:
+        result["dropped"].append({"local_path": str(src), "reason": "scoring_failed"})
+        import traceback
+        result["error"] = str(exc)
+        result["traceback"] = traceback.format_exc()
+        return result
+
+    out_record = dict(record)
+    out_record["quality_score"] = round(float(scores["ovrl"]), 4)
+    for name in ("sig", "bak", "p808"):
+        if name in scores:
+            out_record[f"dnsmos_{name}"] = round(float(scores[name]), 4)
+            
+    result["passed_records"].append(out_record)
+
+    if _worker_dry_run:
+        result["logs"].append({
+            "level": "INFO",
+            "msg": f"[dry-run] would keep {src} (quality_score={out_record['quality_score']:.2f}, bak={out_record.get('dnsmos_bak', 'n/a')})"
+        })
+
+    return result
+
+
 def process(
     manifest_path: Path,
     config: Dict[str, Any],
@@ -71,9 +129,6 @@ def process(
     output_manifest_path.parent.mkdir(parents=True, exist_ok=True)
     dropped_log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if quality_backend is None:
-        quality_backend = DNSMOSBackend()
-
     records = _read_manifest(manifest_path)
     passed = 0
     dropped = 0
@@ -82,56 +137,41 @@ def process(
         "w", encoding="utf-8"
     ) as dropped_f:
         import concurrent.futures
-        import threading
-        lock = threading.Lock()
 
-        def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
-            # Assumes caller holds lock
-            dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
-
-        def process_single_record(record: Dict[str, Any]) -> None:
-            nonlocal passed, dropped
-            src = Path(record["local_path"])
-
-            if not src.exists():
-                with lock:
-                    log_dropped(str(src), "missing_file")
-                    dropped += 1
-                return
-
-            try:
-                # Thread-safe ONNX inference
-                scores = quality_backend.score(src, int(record.get("sample_rate", 16000)))
-            except Exception as exc:
-                with lock:
-                    log_dropped(str(src), "scoring_failed")
-                    dropped += 1
-                    logger.warning("quality scoring failed for %s: %s", src, exc)
-                return
-
-            out_record = dict(record)
-            out_record["quality_score"] = round(float(scores["ovrl"]), 4)
-            for name in ("sig", "bak", "p808"):
-                if name in scores:
-                    out_record[f"dnsmos_{name}"] = round(float(scores[name]), 4)
-            
-            with lock:
-                manifest_f.write(json.dumps(out_record) + "\n")
-                passed += 1
-
-            if dry_run:
-                logger.info(
-                    "[dry-run] would keep %s (quality_score=%.2f, bak=%s)",
-                    src,
-                    out_record["quality_score"],
-                    out_record.get("dnsmos_bak", "n/a"),
-                )
-
+        # Start ProcessPoolExecutor instead of ThreadPoolExecutor
         workers = config.get("workers", 5)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(process_single_record, record) for record in records]
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_worker,
+            initargs=(config, dry_run)
+        ) as executor:
+            futures = [executor.submit(_process_single_record, record) for record in records]
             for future in concurrent.futures.as_completed(futures):
-                future.result()
+                result = future.result()
+                
+                # Write dropped logs
+                for drop_event in result.get("dropped", []):
+                    drop_event["stage"] = STAGE_NAME
+                    dropped_f.write(json.dumps(drop_event) + "\n")
+                    dropped += 1
+                
+                # Forward logger and error messages from worker
+                if "error" in result:
+                    if "traceback" in result:
+                        with open("data/logs/debug_traceback.txt", "a") as dbgf:
+                            dbgf.write(f"Failed {result['record']['local_path']}:\n{result['traceback']}\n")
+                    logger.warning("quality scoring failed for %s: %s", result["record"]["local_path"], result["error"])
+                
+                for log in result.get("logs", []):
+                    if log["level"] == "INFO":
+                        logger.info(log["msg"])
+                    elif log["level"] == "WARNING":
+                        logger.warning(log["msg"])
+                
+                # Write passed records
+                for out_record in result.get("passed_records", []):
+                    manifest_f.write(json.dumps(out_record) + "\n")
+                    passed += 1
 
 
     logger.info("%s: %d passed, %d dropped, %d total", STAGE_NAME, passed, dropped, len(records))

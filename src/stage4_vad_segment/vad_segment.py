@@ -64,6 +64,127 @@ def _read_manifest(manifest_path: Path) -> List[Dict[str, Any]]:
     return records
 
 
+# Module-level variables for the worker process to hold its VAD backend instance
+_worker_vad_backend: Optional[VadBackend] = None
+_worker_config: Dict[str, Any] = {}
+_worker_dry_run: bool = False
+
+def _init_worker(config: Dict[str, Any], dry_run: bool) -> None:
+    """Initialize the global VAD backend for this worker process."""
+    global _worker_vad_backend, _worker_config, _worker_dry_run
+    _worker_config = config
+    _worker_dry_run = dry_run
+    
+    # Initialize the model on this specific process
+    _worker_vad_backend = SileroVadBackend(
+        threshold=config["vad_threshold"],
+        min_speech_duration_ms=config["min_speech_duration_ms"],
+        min_silence_duration_ms=int(config["soft_pause_ms"]),
+        speech_pad_ms=config["speech_pad_ms"],
+    )
+
+def _process_single_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Process a single record. Returns a dict with results to be handled by the main process."""
+    global _worker_vad_backend, _worker_config, _worker_dry_run
+    src = Path(record["local_path"])
+    
+    result: Dict[str, Any] = {
+        "record": record,
+        "dropped": [],
+        "passed_records": [],
+        "logs": []
+    }
+    
+    if not src.exists():
+        result["dropped"].append({"local_path": str(src), "reason": "missing_file"})
+        return result
+
+    audio, sample_rate = sf.read(str(src), dtype="float32", always_2d=False)
+
+    if sample_rate not in SUPPORTED_SAMPLE_RATES:
+        result["dropped"].append({"local_path": str(src), "reason": "unsupported_sample_rate", "sample_rate": sample_rate})
+        return result
+
+    try:
+        if _worker_vad_backend is None:
+            raise RuntimeError("VAD backend not initialized in worker")
+        speech_spans = _worker_vad_backend.get_speech_timestamps(audio, sample_rate)
+    except Exception as exc:
+        result["dropped"].append({"local_path": str(src), "reason": "vad_failed"})
+        result["error"] = str(exc)
+        return result
+
+    if not speech_spans:
+        result["dropped"].append({"local_path": str(src), "reason": "no_speech_detected"})
+        return result
+
+    audio_duration_s = len(audio) / sample_rate
+    target_min_s = float(_worker_config["target_min_s"])
+    target_max_s = float(_worker_config["target_max_s"])
+    
+    clips, dropped_short_spans = pack_segments(
+        speech_spans,
+        audio_duration_s,
+        target_min_s,
+        target_max_s,
+        float(_worker_config["hard_pause_ms"]),
+        float(_worker_config["soft_pause_ms"]),
+        float(_worker_config["search_window_s"]),
+        float(_worker_config["min_clip_s"]),
+        float(_worker_config["pad_ms"]),
+        float(_worker_config["max_edge_silence_ms"]),
+    )
+
+    for span_start, span_end in dropped_short_spans:
+        result["dropped"].append({
+            "local_path": str(src), 
+            "reason": "segment_too_short", 
+            "start_s": round(span_start, 3), 
+            "end_s": round(span_end, 3)
+        })
+
+    stem = src.stem
+    output_dir = Path(_worker_config["output_dir"])
+    
+    for i, clip in enumerate(clips):
+        if clip.short_flag:
+            result["logs"].append({
+                "level": "INFO", 
+                "msg": f"{src} clip {i} is under target_min_s ({clip.duration_s:.2f}s < {target_min_s:.1f}s), reason={clip.cut_reason}"
+            })
+        if clip.duration_s > target_max_s:
+            result["logs"].append({
+                "level": "WARNING", 
+                "msg": f"{src} clip {i} exceeds target_max_s ({clip.duration_s:.2f}s > {target_max_s:.1f}s) -- no valid pause to split on"
+            })
+
+        start_idx = int(clip.start_s * sample_rate)
+        end_idx = int(clip.end_s * sample_rate)
+        segment_audio = audio[start_idx:end_idx]
+
+        dest = output_dir / f"{stem}_{i:03d}.wav"
+        if not _worker_dry_run:
+            sf.write(str(dest), segment_audio, sample_rate)
+
+        out_record = dict(record)
+        out_record.update(
+            {
+                "local_path": str(dest.resolve()) if not _worker_dry_run else str(dest),
+                "parent_local_path": str(src.resolve()),
+                "segment_index": i,
+                "start_s": round(clip.start_s, 3),
+                "end_s": round(clip.end_s, 3),
+                "duration_s": round(clip.duration_s, 3),
+                "sample_rate": sample_rate,
+                "cut_reason": clip.cut_reason,
+                "short_flag": clip.short_flag,
+            }
+        )
+        result["passed_records"].append(out_record)
+        
+    return result
+
+
 def process(
     manifest_path: Path,
     config: Dict[str, Any],
@@ -113,126 +234,37 @@ def process(
         "w", encoding="utf-8"
     ) as dropped_f:
         import concurrent.futures
-        import threading
-        lock = threading.Lock()
 
-        def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
-            # Assumes caller holds lock
-            dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
-
-        def process_single_record(record: Dict[str, Any]) -> None:
-            nonlocal passed, dropped
-            src = Path(record["local_path"])
-
-            if not src.exists():
-                with lock:
-                    log_dropped(str(src), "missing_file")
-                    dropped += 1
-                return
-
-            audio, sample_rate = sf.read(str(src), dtype="float32", always_2d=False)
-
-            if sample_rate not in SUPPORTED_SAMPLE_RATES:
-                with lock:
-                    log_dropped(str(src), "unsupported_sample_rate", sample_rate=sample_rate)
-                    dropped += 1
-                return
-
-            try:
-                # Thread-safe PyTorch inference
-                speech_spans = vad_backend.get_speech_timestamps(audio, sample_rate)
-            except Exception as exc:
-                with lock:
-                    log_dropped(str(src), "vad_failed")
-                    dropped += 1
-                    logger.warning("VAD failed for %s: %s", src, exc)
-                return
-
-            if not speech_spans:
-                with lock:
-                    log_dropped(str(src), "no_speech_detected")
-                    dropped += 1
-                return
-
-            audio_duration_s = len(audio) / sample_rate
-            clips, dropped_short_spans = pack_segments(
-                speech_spans,
-                audio_duration_s,
-                target_min_s,
-                target_max_s,
-                hard_pause_ms,
-                soft_pause_ms,
-                search_window_s,
-                min_clip_s,
-                pad_ms,
-                max_edge_silence_ms,
-            )
-
-            with lock:
-                for span_start, span_end in dropped_short_spans:
-                    log_dropped(str(src), "segment_too_short", start_s=round(span_start, 3), end_s=round(span_end, 3))
-                    dropped += 1
-
-            stem = src.stem
-            
-            # Write clips safely
-            local_passed = 0
-            records_to_write = []
-            
-            for i, clip in enumerate(clips):
-                if clip.short_flag:
-                    logger.info(
-                        "%s clip %d is under target_min_s (%.2fs < %.1fs), reason=%s",
-                        src,
-                        i,
-                        clip.duration_s,
-                        target_min_s,
-                        clip.cut_reason,
-                    )
-                if clip.duration_s > target_max_s:
-                    logger.warning(
-                        "%s clip %d exceeds target_max_s (%.2fs > %.1fs) -- no valid pause to split on",
-                        src,
-                        i,
-                        clip.duration_s,
-                        target_max_s,
-                    )
-
-                start_idx = int(clip.start_s * sample_rate)
-                end_idx = int(clip.end_s * sample_rate)
-                segment_audio = audio[start_idx:end_idx]
-
-                dest = output_dir / f"{stem}_{i:03d}.wav"
-                if not dry_run:
-                    sf.write(str(dest), segment_audio, sample_rate)
-
-                out_record = dict(record)
-                out_record.update(
-                    {
-                        "local_path": str(dest.resolve()) if not dry_run else str(dest),
-                        "parent_local_path": str(src.resolve()),
-                        "segment_index": i,
-                        "start_s": round(clip.start_s, 3),
-                        "end_s": round(clip.end_s, 3),
-                        "duration_s": round(clip.duration_s, 3),
-                        "sample_rate": sample_rate,
-                        "cut_reason": clip.cut_reason,
-                        "short_flag": clip.short_flag,
-                    }
-                )
-                records_to_write.append(out_record)
-                local_passed += 1
-                
-            with lock:
-                for out_record in records_to_write:
-                    manifest_f.write(json.dumps(out_record) + "\n")
-                passed += local_passed
-
+        # Start ProcessPoolExecutor instead of ThreadPoolExecutor
         workers = config.get("workers", 5)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(process_single_record, record) for record in records]
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_worker,
+            initargs=(config, dry_run)
+        ) as executor:
+            futures = [executor.submit(_process_single_record, record) for record in records]
             for future in concurrent.futures.as_completed(futures):
-                future.result()
+                result = future.result()
+                
+                # Write dropped logs
+                for drop_event in result.get("dropped", []):
+                    drop_event["stage"] = STAGE_NAME
+                    dropped_f.write(json.dumps(drop_event) + "\n")
+                    dropped += 1
+                
+                # Forward logger messages from worker
+                if "error" in result:
+                    logger.warning("VAD failed for %s: %s", result["record"]["local_path"], result["error"])
+                for log in result.get("logs", []):
+                    if log["level"] == "INFO":
+                        logger.info(log["msg"])
+                    elif log["level"] == "WARNING":
+                        logger.warning(log["msg"])
+                
+                # Write passed records
+                for out_record in result.get("passed_records", []):
+                    manifest_f.write(json.dumps(out_record) + "\n")
+                    passed += 1
 
 
     logger.info("%s: %d clips passed, %d dropped, %d input files", STAGE_NAME, passed, dropped, len(records))
