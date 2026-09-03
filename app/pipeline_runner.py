@@ -470,6 +470,7 @@ def run_pipeline(
     max_rows: Optional[int] = None,
     only_rows: Optional[Dict[str, set]] = None,
     configs: Optional[Dict[str, Dict[str, Any]]] = None,
+    start_stage_key: Optional[str] = None,
     on_stage_start: Optional[Callable[[str], None]] = None,
     on_stage_done: Optional[Callable[[str, Dict[str, int]], None]] = None,
     on_stage_skipped: Optional[Callable[[str, str], None]] = None,
@@ -488,11 +489,21 @@ def run_pipeline(
     `only_rows` narrows a sheet run to specific rows ({tab: {row numbers}});
     `max_rows` caps how many rows stage 0 takes. Either one, or
     `max_rows=1`, gives you a single-file test run.
+
+    `start_stage_key` resumes from a specific stage and then continues
+    through the remaining applicable stages. Earlier stages are left as-is
+    because their outputs are expected to already exist on disk.
     """
     if input_kind not in INPUT_KINDS:
         raise ValueError(f"unknown input_kind: {input_kind!r}")
-    if input_kind == "zip" and zip_path is None:
+    if input_kind == "zip" and zip_path is None and start_stage_key is None:
         raise ValueError("zip_path is required when input_kind == 'zip'")
+    if start_stage_key is not None:
+        start_stage = STAGE_BY_KEY.get(start_stage_key)
+        if start_stage is None or not start_stage.implemented:
+            raise ValueError(f"stage {start_stage_key!r} has no runner implemented")
+        if input_kind not in start_stage.input_kinds:
+            raise ValueError(f"stage {start_stage_key!r} does not apply to {input_kind} input")
 
     run_dir = Path(run_dir)
     if configs is None:
@@ -505,10 +516,16 @@ def run_pipeline(
             max_rows=max_rows,
         )
     results: Dict[str, Dict[str, int]] = {}
+    reached_start_stage = start_stage_key is None
 
     for stage in STAGES:
         if not stage.implemented:
             continue
+        if not reached_start_stage:
+            if stage.key == start_stage_key:
+                reached_start_stage = True
+            else:
+                continue
         if input_kind not in stage.input_kinds:
             if on_stage_skipped:
                 on_stage_skipped(stage.key, _skip_reason(stage, input_kind))

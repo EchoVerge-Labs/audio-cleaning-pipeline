@@ -20,8 +20,8 @@ is still a human step and belongs before stage 10's publish; this app
 doesn't automate it.
 
 Each implemented stage also gets a "Rerun" button so a later stage (e.g.
-stage4's segmentation config) can be re-tuned and re-run on its own,
-against whatever the previous stage already wrote to disk, without
+stage4's segmentation config) can be re-tuned and continued from that
+point against whatever the previous stage already wrote to disk, without
 re-running Drive downloads or earlier stages every time. "Refresh"
 re-syncs the displayed status of every stage with what's actually on disk
 for the current run (e.g. if a stage was rerun, or run from the CLI
@@ -47,7 +47,6 @@ from app.pipeline_runner import (
     PipelineError,
     build_stage_configs,
     run_pipeline,
-    run_single_stage,
     stage_rerun_ready,
     stages_for,
 )
@@ -414,26 +413,49 @@ elif rerun_clicked_stage is not None:
     run_state["stage_status"][rerun_clicked_stage] = {"state": "running", "summary": None, "message": None}
     placeholders[rerun_clicked_stage].markdown(_stage_line(stage, run_state["stage_status"][rerun_clicked_stage]))
 
+    def mark_running(key: str) -> None:
+        run_state["stage_status"][key] = {"state": "running", "summary": None, "message": None}
+        placeholders[key].markdown(_stage_line(STAGE_BY_KEY[key], run_state["stage_status"][key]))
+
+    def mark_done(key: str, summary: dict) -> None:
+        run_state["stage_status"][key] = {"state": "done", "summary": summary, "message": None}
+        placeholders[key].markdown(_stage_line(STAGE_BY_KEY[key], run_state["stage_status"][key]))
+
+    def mark_skipped(key: str, reason: str) -> None:
+        run_state["stage_status"][key] = {"state": "skipped", "summary": None, "message": reason}
+        placeholders[key].markdown(_stage_line(STAGE_BY_KEY[key], run_state["stage_status"][key]))
+
     try:
-        with st.spinner(f"Rerunning stage {stage.number} — {stage.name}…"):
-            summary = run_single_stage(
-                rerun_clicked_stage,
-                run_state["run_dir"],
-                run_state["configs"],
-                run_state["input_kind"],
-                dry_run=run_state["dry_run"],
+        with st.spinner(f"Continuing from stage {stage.number} — {stage.name}…"):
+            run_pipeline(
+                run_dir=run_state["run_dir"],
+                input_kind=run_state["input_kind"],
+                drive_folder_url=run_state["drive_folder_url"],
                 zip_path=run_state["zip_path"],
+                dry_run=run_state["dry_run"],
+                configs=run_state["configs"],
+                start_stage_key=rerun_clicked_stage,
+                on_stage_start=mark_running,
+                on_stage_done=mark_done,
+                on_stage_skipped=mark_skipped,
             )
     except PipelineError as exc:
-        run_state["stage_status"][rerun_clicked_stage] = {"state": "failed", "summary": None, "message": str(exc)}
-        run_state["last_message"] = ("error", f"Stage {stage.number} ({stage.name}) failed: {exc}")
+        failed_stage = STAGE_BY_KEY[exc.stage_key]
+        run_state["stage_status"][exc.stage_key] = {"state": "failed", "summary": None, "message": str(exc)}
+        run_state["last_message"] = (
+            "error",
+            f"Pipeline stopped at stage {failed_stage.number} ({failed_stage.name}): {exc}",
+        )
     else:
-        run_state["stage_status"][rerun_clicked_stage] = {"state": "done", "summary": summary, "message": None}
-        run_state["last_message"] = ("success", f"Stage {stage.number} ({stage.name}) rerun complete.")
+        last_stage = _last_stage_for(run_state["input_kind"])
+        run_state["last_message"] = (
+            "success",
+            f"Pipeline continued from stage {stage.number} through stage {last_stage.number} ({last_stage.name}).",
+        )
 
     # Same reasoning as the full-pipeline-run branch above: force a fresh
     # pass so every stage's "Rerun" button re-evaluates against the disk
-    # state this rerun just produced (e.g. a stage further down the list
+    # state this continued run just produced (e.g. a stage further down the list
     # becomes rerun-able the moment this one's output lands).
     st.rerun()
 

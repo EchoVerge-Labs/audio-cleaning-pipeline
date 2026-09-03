@@ -363,6 +363,50 @@ class TestRunPipeline:
         with pytest.raises(ValueError):
             run_pipeline(run_dir=tmp_path / "run", input_kind="zip", zip_path=None)
 
+    def test_start_stage_continues_through_remaining_stages(self, tmp_path, monkeypatch):
+        calls = []
+
+        monkeypatch.setattr(
+            pipeline_runner,
+            "run_stage1",
+            lambda config, dry_run=False: calls.append("stage1") or {"passed": 1, "dropped": 0, "total": 1},
+        )
+        monkeypatch.setattr(
+            pipeline_runner,
+            "run_stage2",
+            lambda audio_dir, config, dry_run=False: calls.append("stage2") or {"passed": 1, "dropped": 0, "total": 1},
+        )
+        monkeypatch.setattr(
+            pipeline_runner,
+            "run_stage3",
+            lambda manifest_path, config, dry_run=False: calls.append("stage3") or {"passed": 1, "dropped": 0, "total": 1},
+        )
+        for stage_key in ("stage4", "stage5", "stage6", "stage7", "stage8", "stage9"):
+            monkeypatch.setattr(
+                pipeline_runner,
+                f"run_{stage_key}",
+                lambda manifest_path, config, dry_run=False, stage_key=stage_key: calls.append(stage_key)
+                or {"passed": 1, "dropped": 0, "total": 1},
+            )
+
+        started, done, skipped = [], [], []
+        results = run_pipeline(
+            run_dir=tmp_path / "run",
+            input_kind="drive",
+            drive_folder_url="https://drive.google.com/drive/folders/xyz",
+            start_stage_key="stage4",
+            on_stage_start=lambda key: started.append(key),
+            on_stage_done=lambda key, summary: done.append(key),
+            on_stage_skipped=lambda key, reason: skipped.append(key),
+        )
+
+        expected_order = ["stage4", "stage5", "stage6", "stage7", "stage8", "stage9"]
+        assert calls == expected_order
+        assert started == expected_order
+        assert done == expected_order
+        assert skipped == ["stage10"]
+        assert list(results) == expected_order
+
 
 class TestRunSingleStage:
     def test_reruns_stage4_alone_using_existing_stage3_output(self, tmp_path, monkeypatch):
