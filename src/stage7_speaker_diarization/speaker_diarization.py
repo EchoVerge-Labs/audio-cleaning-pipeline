@@ -94,6 +94,7 @@ def process(
     config: Dict[str, Any],
     dry_run: bool = False,
     diarization_backend: Optional[DiarizationBackend] = None,
+    progress=None,
 ) -> Dict[str, int]:
     """Run speaker diarization over every stage6 manifest entry, tagging
     each kept clip with `overlap_flag`.
@@ -128,7 +129,7 @@ def process(
     with output_manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
         "w", encoding="utf-8"
     ) as dropped_f:
-        for record in records:
+        for index, record in enumerate(records, start=1):
             src = Path(record["local_path"])
 
             if not src.exists():
@@ -149,6 +150,8 @@ def process(
             out_record["speaker_count"] = count_speakers(spans)
             manifest_f.write(json.dumps(out_record) + "\n")
             passed += 1
+            if progress:
+                progress("diarization", {"record": index, "state": "running"})
 
             if dry_run:
                 logger.info(

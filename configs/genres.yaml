@@ -1,0 +1,9 @@
+# Existing corpus vocabulary, formerly KNOWN_GENRES in the Streamlit app.
+genres:
+  - drama
+  - education
+  - interview
+  - news
+  - podcast_or_discussion
+  - political_speech
+  - vlog

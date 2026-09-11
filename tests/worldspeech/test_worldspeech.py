@@ -1,0 +1,591 @@
+"""Offline contract tests: real ffmpeg/LUFS, mocked source rows and Google/model services."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from src.integrations.sheets_client import SheetsError
+from src.stage8_dedup_segment.similarity import hamming_similarity
+from src.stage10_publish.worldspeech import EXTRA_FIELDS
+from src.worldspeech import dedup, intake, pipeline
+from src.worldspeech.config import load_config, validate_config
+from src.worldspeech.io import read_manifest
+from src.worldspeech.manifest_adapter import adapt_record, filename
+from tests.fakes import FakeDriveStore, FakeSheetsClient
+
+
+@pytest.fixture
+def config(tmp_path):
+    config = load_config()
+    config["paths"].update(
+        working_dir=str(tmp_path / "runs"),
+        cache_dir=str(tmp_path / "cache"),
+        dropped_log_path=str(tmp_path / "logs" / "dropped.jsonl"),
+    )
+    config["dedup"].update(scope="selected", index_path=str(tmp_path / "index.sqlite"))
+    config["selection"].update(target_hours=1, shuffle_buffer_size=2)
+    return config
+
+
+def audio_bytes(seconds=2, channels=2, seed=9, rate=24000):
+    rng = np.random.default_rng(seed)
+    audio = rng.normal(0, 0.03, (int(rate * seconds), channels))
+    buffer = io.BytesIO()
+    sf.write(buffer, audio, rate, format="WAV", subtype="PCM_16")
+    return buffer.getvalue()
+
+
+def source(identifier="lk:2020/001", seconds=2, seed=9):
+    return {
+        "segment_id": identifier,
+        "duration": seconds,
+        "session_date": "2020-01-03",
+        "source_url": "https://parliament.lk/session/one",
+        "source": "parliament_lk",
+        "cer": 0.1,
+        "snr": 12.0,
+        "dnsmos_ovr": 3.0,
+        "dnsmos_bak": 3.8,
+        "source_start_s": 20,
+        "source_end_s": 20 + seconds,
+        "audio": {"bytes": audio_bytes(seconds, seed=seed), "path": None},
+    }
+
+
+class Speech:
+    def __init__(self, spans=None):
+        self.spans = spans or [("speech", 0, 2)]
+
+    def segment(self, path):
+        return self.spans
+
+
+class Language:
+    def __init__(self, scores=None):
+        self.scores = scores or [("si", 0.7), ("en", 0.25)]
+
+    def classify(self, path, top_k):
+        return self.scores
+
+
+class Diarization:
+    def __init__(self, spans=None):
+        self.spans = spans or [(0.0, 1.0, "SPEAKER_00"), (1.0, 2.0, "SPEAKER_01")]
+
+    def diarize(self, path):
+        return self.spans
+
+
+def run(config, **kwargs):
+    return pipeline.run_pipeline(
+        config,
+        rows=kwargs.pop("rows", [source()]),
+        speech_backend=kwargs.pop("speech_backend", Speech()),
+        langid_backend=kwargs.pop("langid_backend", Language()),
+        diarization_backend=kwargs.pop("diarization_backend", Diarization()),
+        **kwargs,
+    )
+
+
+def google(config, headers=None):
+    drive = FakeDriveStore()
+    root = drive.add_folder("Pre Processed Data")
+    for language in ("Sinhala", "Tamil"):
+        folder = drive.add_folder(language, root.id)
+        drive.add_folder("political_speech", folder.id)
+    from src.stage10_publish.clip_rows import DEFAULT_CLIP_COLUMNS
+
+    headers = list(dict.fromkeys([*DEFAULT_CLIP_COLUMNS, *EXTRA_FIELDS])) if headers is None else headers
+    sheets = FakeSheetsClient({f"Pre-Processed-{language}": [headers] for language in ("Sinhala", "Tamil")})
+    return drive, sheets
+
+
+def publish_settings(run_dir):
+    import yaml
+
+    path = Path(run_dir) / "stage_configs.yaml"
+    settings = yaml.safe_load(path.read_text())
+    settings["publish"]["drive_root_folder_id"] = "root"
+    settings["publish"]["spreadsheet_id"] = "fake"
+    path.write_text(yaml.safe_dump(settings))
+
+
+@pytest.mark.parametrize("language,expected", [("si_lk", "Sinhala"), ("ta_lk", "Tamil")])
+def test_mapping_provenance_without_transcripts(config, tmp_path, language, expected):
+    config["dataset"]["language_config"] = language
+    row = source()
+    record = adapt_record(row, tmp_path / "source.opus", config, 24000)
+    assert record["source_dataset_id"] == row["segment_id"]
+    assert record["source_type"] == "worldspeech"
+    assert record["source_dataset"] == "disco-eth/WorldSpeech"
+    assert record["source_split"] == "train"
+    assert record["source_url"] == ""
+    assert record["original_source_url"] == row["source_url"]
+    assert record["language"] == expected
+    assert record["original_sample_rate"] == 24000
+    assert record["license"] == "cc-by-nc-4.0"
+    assert record["dnsmos_bak"] == 3.8
+    assert record["worldspeech_metadata"]["source_start_s"] == 20
+    assert "matrix_language" not in record
+    assert "speaker_count" not in record
+    assert "consent" not in record
+
+
+def test_filename_safe_stable_and_collision_resistant():
+    one = filename({"segment_id": "a/b"}, "si_lk")
+    assert one == filename({"segment_id": "a/b"}, "si_lk")
+    assert one != filename({"segment_id": "a:b"}, "si_lk")
+    assert one != filename({"segment_id": "a/b"}, "ta_lk")
+    assert "/" not in one and ":" not in one and one.startswith("ws_si_")
+
+
+def test_limits_seed_dates(config):
+    rows = [{"segment_id": str(i), "duration": 30, "session_date": "2020-01-03"} for i in range(40)]
+    config["selection"].update(target_hours=100 / 3600, max_records=2)
+    selected = list(intake.selected_rows(rows, config))
+    assert len(selected) == 2
+    assert selected == list(intake.selected_rows(rows, config))
+    config["selection"]["date_from"] = "2020-02-01"
+    assert list(intake.selected_rows(rows, config)) == []
+
+
+def test_invalid_selection_and_schema(config):
+    for key, value in [("target_hours", float("nan")), ("max_records", 0)]:
+        bad = copy.deepcopy(config)
+        bad["selection"][key] = value
+        with pytest.raises(ValueError):
+            validate_config(bad)
+    config["dataset"]["split"] = "test"
+    with pytest.raises(ValueError):
+        validate_config(config)
+
+
+def test_cache_reused_without_mutating_source(config):
+    row = source()
+    path = intake.materialize_audio(row, config)
+    before = path.read_bytes()
+    assert path == intake.materialize_audio(row, config)
+    config["reuse_cache"] = False
+    assert path != intake.materialize_audio(row, config)
+    assert path.read_bytes() == before
+
+
+def test_real_30_second_normalization_and_tags(config):
+    row = source(seconds=30)
+    original = hashlib.sha256(row["audio"]["bytes"]).hexdigest()
+    result = run(config, rows=[row])
+    (record,) = read_manifest(Path(result["manifest"]))
+    info = sf.info(record["local_path"])
+    assert info.samplerate == 16000
+    assert info.channels == 1
+    assert info.subtype == "PCM_16" and info.format == "WAV"
+    assert info.duration == pytest.approx(30)
+    assert record["output_lufs"] == pytest.approx(-23, abs=0.1)
+    assert hashlib.sha256(Path(record["original_local_path"]).read_bytes()).hexdigest() == original
+    assert record["matrix_language"] == "si" and record["code_mix"] is True
+    assert record["embedded_languages"] == ["en"]
+    assert record["dnsmos_ovr"] == 3
+    assert set(result["stages"]) == {"intake", "format", "speech", "language", "dedup"}
+
+
+def test_optional_diarization_adds_speaker_count(config):
+    config["diarization"] = True
+    result = run(config)
+    (record,) = read_manifest(Path(result["manifest"]))
+    assert record["speaker_count"] == 2
+    assert record["overlap_flag"] is False
+    assert "diarization" in result["stages"]
+
+
+def test_gender_detection_is_opt_in(config):
+    config["speech"]["detect_gender"] = True
+    result = run(
+        config,
+        speech_backend=Speech([("male", 0, 1), ("female", 1, 2)]),
+    )
+    (record,) = read_manifest(Path(result["manifest"]))
+    assert record["male_speech_s"] == 1
+    assert record["female_speech_s"] == 1
+
+
+def test_shared_lufs_target_is_used(config, tmp_path):
+    path = tmp_path / "stage3.yaml"
+    path.write_text("target_lufs: -19.0\n")
+    config["stages"]["format_config"] = str(path)
+    result = run(config)
+    assert read_manifest(Path(result["manifest"]))[0]["output_lufs"] == pytest.approx(-19, abs=0.1)
+
+
+@pytest.mark.parametrize(
+    "backend,expected_reason",
+    [
+        (Language([("en", 0.99)]), "off_target_language"),
+    ],
+)
+def test_wrong_language_logs_dataset_id(config, backend, expected_reason):
+    result = run(config, langid_backend=backend)
+    assert read_manifest(Path(result["manifest"])) == []
+    (drop,) = read_manifest(Path(config["paths"]["dropped_log_path"]))
+    assert drop["stage"] == "stage6_language_id"
+    assert drop["reason"] == expected_reason
+    assert drop["source_dataset_id"] == "lk:2020/001"
+
+
+def test_uncertain_language_kept_for_review(config):
+    result = run(config, langid_backend=Language([("en", 0.3)]))
+    (record,) = read_manifest(Path(result["manifest"]))
+    assert record["language_review_reason"] == "low_confidence"
+    assert "matrix_language" not in record
+
+
+@pytest.mark.parametrize(
+    "spans,kept", [([("speech", 0, 0.2), ("noise", 0.2, 2)], True), ([("music", 0, 2)], False)]
+)
+def test_speech_validation_keeps_background_noise(config, spans, kept):
+    result = run(config, speech_backend=Speech(spans))
+    assert bool(read_manifest(Path(result["manifest"]))) == kept
+    if not kept:
+        (drop,) = read_manifest(Path(config["paths"]["dropped_log_path"]))
+        assert drop["stage"] == "stage5_speech_music" and drop["reason"] == "music_only"
+
+
+def test_corrupt_and_dead_audio_logged(config):
+    corrupt, silent = source("corrupt"), source("silent")
+    corrupt["audio"]["bytes"] = b"not audio"
+    buffer = io.BytesIO()
+    sf.write(buffer, np.zeros(24000), 24000, format="WAV")
+    silent["audio"]["bytes"] = buffer.getvalue()
+    result = run(config, rows=[corrupt, silent])
+    assert result["final_usable_hours"] == 0
+    drops = read_manifest(Path(config["paths"]["dropped_log_path"]))
+    assert {d["source_dataset_id"] for d in drops} == {"corrupt", "silent"}
+    assert all(d["stage"] == "stage3_format_loudness" for d in drops)
+
+
+def test_selected_dedup(config):
+    result = run(config, rows=[source("one"), source("two")])
+    assert result["duplicate_clips"] == 1
+    assert len(read_manifest(Path(result["manifest"]))) == 1
+
+
+def test_cross_corpus_duplicate_existing_audio_never_changed(config, tmp_path):
+    first = run(config)
+    reference = Path(first["manifest"])
+    path = Path(read_manifest(reference)[0]["local_path"])
+    before = path.read_bytes()
+    config["dedup"].update(scope="corpus", sync_drive=False, reference_manifests=[str(reference)])
+    result = run(config, rows=[source("second-id")])
+    assert result["duplicate_clips"] == 1
+    assert read_manifest(Path(result["manifest"])) == []
+    assert path.read_bytes() == before
+
+
+def test_missing_reference_fails_closed(config):
+    config["dedup"].update(scope="corpus", sync_drive=False, reference_manifests=["/does/not/exist.jsonl"])
+    with pytest.raises(FileNotFoundError):
+        run(config)
+
+
+def test_vectorized_score_matches_existing_stage8(tmp_path):
+    settings = dedup.stage8.load_config(None)
+    index = dedup.FingerprintIndex(tmp_path / "fp.sqlite", settings, 16000)
+    rng = np.random.default_rng(4)
+    first = [int(v) for v in rng.integers(0, 2**32, size=30, dtype=np.uint32)]
+    second = first[:28]
+    second[5] ^= 0xFFFF
+    index.add("reference", "", "Sinhala", first)
+    found = index.duplicate(second, "Sinhala", {"reference"}, 10)
+    assert found[1] == pytest.approx(hamming_similarity(first, second, 32))
+    index.close()
+
+
+def test_publish_mapping_existing_tabs_no_source_sheet(config):
+    result = run(config)
+    publish_settings(result["run_dir"])
+    drive, sheets = google(config)
+    original_headers = copy.deepcopy(sheets.tabs)
+    published = pipeline.publish_approved(
+        Path(result["run_dir"]), approved=True, drive_store=drive, sheets_client=sheets
+    )
+    assert published["passed"] == 1 and published["clip_rows_written"] == 1
+    tab, row = sheets.appends[0]
+    assert tab == "Pre-Processed-Sinhala"
+    assert row["source_url"] == ""
+    assert row["preprocess_drive_link"].startswith("https://drive.google.com/file/d/")
+    assert row["preprocess_check"] is True
+    assert row["raw_duration_minutes"] == pytest.approx(2 / 60, abs=1e-6)
+    assert row["usable_duration_minutes"] == pytest.approx(2 / 60, abs=1e-6)
+    assert row["source_id"] == "lk:2020/001"
+    assert row["source_type"] == "worldspeech"
+    assert row.get("speaker_count", "") == row.get("speaker_gender", "") == row.get("consent", "") == ""
+    assert row["code_switching"] == "sinhala-english"
+    assert sheets.updates == []
+    for tab in sheets.tabs:
+        assert sheets.tabs[tab][0] == original_headers[tab][0]
+    assert set(sheets.tabs) == set(original_headers)
+    assert len(drive.uploaded) == 2  # one final WAV and clips.jsonl, no raw upload
+    assert all(
+        drive.path_of(item.id).startswith("Pre Processed Data/Sinhala/political_speech/worldspeech/")
+        for item in drive.items.values()
+        if not item.is_folder
+    )
+
+
+def test_missing_optional_headers_and_retry_idempotence(config):
+    result = run(config)
+    publish_settings(result["run_dir"])
+    drive, sheets = google(config, ["name_in_drive", "source_url", "preprocess_drive_link"])
+    for _ in range(2):
+        summary = pipeline.publish_approved(
+            Path(result["run_dir"]), approved=True, drive_store=drive, sheets_client=sheets
+        )
+        assert summary["dropped"] == 0
+    assert len(sheets.appends) == 1
+    assert len(drive.uploaded) == 2
+    assert set(sheets.appends[0][1]) == {"name_in_drive", "source_url", "preprocess_drive_link"}
+
+
+def test_sidecar_merges_across_runs(config):
+    drive, sheets = google(config)
+    for i in range(2):
+        result = run(config, rows=[source(str(i), seed=i)])
+        publish_settings(result["run_dir"])
+        pipeline.publish_approved(
+            Path(result["run_dir"]), approved=True, drive_store=drive, sheets_client=sheets
+        )
+    (sidecar,) = [item for item in drive.items.values() if item.name == "clips.jsonl"]
+    rows = [json.loads(line) for line in drive.contents[sidecar.id].splitlines()]
+    assert {r["source_dataset_id"] for r in rows} == {"0", "1"}
+    assert len(sheets.appends) == 2
+
+
+def test_publish_requires_review_and_detects_manifest_changes(config):
+    result = run(config)
+    with pytest.raises(ValueError, match="Spot-check"):
+        pipeline.publish_approved(Path(result["run_dir"]))
+    Path(result["manifest"]).write_text("\n")
+    with pytest.raises(ValueError, match="changed"):
+        pipeline.publish_approved(Path(result["run_dir"]), approved=True)
+
+
+def test_failed_sheet_append_retry(config):
+    result = run(config)
+    publish_settings(result["run_dir"])
+    drive, sheets = google(config)
+    append = sheets.append_rows
+
+    def fail(*args):
+        raise SheetsError("offline")
+
+    sheets.append_rows = fail
+    summary = pipeline.publish_approved(
+        Path(result["run_dir"]), approved=True, drive_store=drive, sheets_client=sheets
+    )
+    assert summary["passed"] == 0 and summary["dropped"] == 1
+    assert read_manifest(Path(result["run_dir"]) / "manifests" / "published.jsonl") == []
+    sheets.append_rows = append
+    summary = pipeline.publish_approved(
+        Path(result["run_dir"]), approved=True, drive_store=drive, sheets_client=sheets
+    )
+    assert summary["passed"] == 1
+    assert len(drive.uploaded) == 2
+
+
+def test_dagster_worldspeech_is_separate():
+    from src.orchestration.worldspeech import defs
+
+    assert {job.name for job in defs.jobs} == {"worldspeech_import_job", "worldspeech_publish_job"}
+
+
+def test_loader_requests_train_undecoded_and_metadata_projection(config, monkeypatch):
+    import datasets
+    import huggingface_hub
+
+    calls = []
+
+    class Stream:
+        def cast_column(self, name, feature):
+            assert name == "audio" and feature.decode is False
+            return self
+
+    class Api:
+        def dataset_info(self, repo_id, revision):
+            return type("Info", (), {"sha": "a" * 40})()
+
+    def load(*args, **kwargs):
+        calls.append((args, kwargs))
+        return Stream()
+
+    monkeypatch.setattr(datasets, "load_dataset", load)
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    intake.open_dataset(config)
+    intake.open_dataset(config, metadata_only=True)
+    args, options = calls[0]
+    assert args == ("disco-eth/WorldSpeech", "si_lk")
+    assert options["split"] == "train" and options["streaming"] is True
+    assert options["revision"] == "a" * 40
+    assert "audio" not in calls[1][1]["columns"]
+
+
+def test_selection_cache_avoids_streaming_again(config, tmp_path, monkeypatch):
+    config["dataset"]["revision"] = "a" * 40
+    calls = []
+
+    def dataset(*args, **kwargs):
+        calls.append(1)
+        return [source()]
+
+    monkeypatch.setattr(intake, "open_dataset", dataset)
+    first = intake.process(config, tmp_path / "one")
+    second = intake.process(config, tmp_path / "two")
+    assert len(calls) == 1
+    assert read_manifest(first)[0]["source_dataset_id"] == read_manifest(second)[0]["source_dataset_id"]
+
+
+def test_drive_index_downloads_once_and_never_uploads(config):
+    result = run(config)
+    record = read_manifest(Path(result["manifest"]))[0]
+    drive, _ = google(config)
+    language = drive.find_folder("Sinhala", drive.find_folder("Pre Processed Data", "root").id)
+    genre = drive.find_folder("political_speech", language.id)
+    drive.add_file("existing.wav", genre.id, Path(record["local_path"]).read_bytes())
+    calls = []
+    download = drive.download_file
+
+    def track(identifier, destination):
+        calls.append(identifier)
+        download(identifier, destination)
+
+    drive.download_file = track
+    config["dedup"].update(scope="corpus", sync_drive=True)
+    settings, _, publishing = pipeline.stage_configs(config, Path(result["run_dir"]))
+    publishing["drive_root_folder_id"] = "root"
+    for _ in range(2):
+        index = dedup.FingerprintIndex(
+            Path(config["dedup"]["index_path"]), dedup.stage8.load_config(None), 16000
+        )
+        keys = dedup.sync_references(index, config, settings, publishing, "Sinhala", drive)
+        assert len(keys) == 1
+        index.close()
+    assert len(calls) == 1 and drive.uploaded == []
+
+
+def test_missing_tab_never_creates_or_uploads(config):
+    result = run(config)
+    publish_settings(result["run_dir"])
+    drive, sheets = google(config)
+    del sheets.tabs["Pre-Processed-Sinhala"]
+    published = pipeline.publish_approved(
+        Path(result["run_dir"]), approved=True, drive_store=drive, sheets_client=sheets
+    )
+    assert published["dropped"] == 1
+    assert "Pre-Processed-Sinhala" not in sheets.tabs
+    assert drive.uploaded == []
+
+
+def test_unknown_genre_does_not_create_folder_and_logs(config):
+    result = run(config)
+    publish_settings(result["run_dir"])
+    drive, sheets = google(config)
+    for identifier, item in list(drive.items.items()):
+        if item.name == "political_speech":
+            del drive.items[identifier]
+            del drive.parents[identifier]
+    published = pipeline.publish_approved(
+        Path(result["run_dir"]), approved=True, drive_store=drive, sheets_client=sheets
+    )
+    assert published["dropped"] == 1 and drive.uploaded == []
+    assert not any(item.name == "political_speech" for item in drive.items.values())
+    assert read_manifest(Path(config["paths"]["dropped_log_path"]))[-1]["source_dataset_id"] == "lk:2020/001"
+
+
+def test_tamil_publishes_to_existing_tamil_tab(config):
+    config["dataset"]["language_config"] = "ta_lk"
+    result = run(config, langid_backend=Language([("ta", 0.8), ("en", 0.2)]))
+    publish_settings(result["run_dir"])
+    drive, sheets = google(config)
+    summary = pipeline.publish_approved(
+        Path(result["run_dir"]), approved=True, drive_store=drive, sheets_client=sheets
+    )
+    assert summary["passed"] == 1
+    assert sheets.appends[0][0] == "Pre-Processed-Tamil"
+    assert sheets.appends[0][1]["name_in_drive"].startswith("ws_ta_")
+
+
+def test_reviewed_audio_changed_prevents_publish(config):
+    result = run(config)
+    record = read_manifest(Path(result["manifest"]))[0]
+    Path(record["local_path"]).write_bytes(b"changed after review")
+    publish_settings(result["run_dir"])
+    drive, sheets = google(config)
+    summary = pipeline.publish_approved(
+        Path(result["run_dir"]), approved=True, drive_store=drive, sheets_client=sheets
+    )
+    assert summary["dropped"] == 1 and drive.uploaded == [] and sheets.appends == []
+
+
+def test_manual_rejection_logs_without_upload(config):
+    result = run(config)
+    publish_settings(result["run_dir"])
+    drive, sheets = google(config)
+    summary = pipeline.publish_approved(
+        Path(result["run_dir"]),
+        approved=True,
+        rejected_ids=["lk:2020/001"],
+        drive_store=drive,
+        sheets_client=sheets,
+    )
+    assert summary["total"] == 0 and drive.uploaded == []
+    assert read_manifest(Path(config["paths"]["dropped_log_path"]))[-1]["reason"] == "manual_rejection"
+
+
+def test_streamlit_tab_and_defaults():
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_file("app/streamlit_app.py").run(timeout=30)
+    assert not app.exception
+    assert [tab.label for tab in app.tabs] == ["YouTube Pipeline", "WorldSpeech Import"]
+    assert app.number_input(key="ws_hours").value == 100
+    app.selectbox(key="ws_language").select("ta_lk").run()
+    assert not app.exception
+    assert not any(button.label == "Publish Approved Clips" for button in app.button)
+
+
+def test_invalid_worldspeech_config_leaves_youtube_ui_available(monkeypatch):
+    from app import worldspeech_tab
+    from streamlit.testing.v1 import AppTest
+
+    def invalid():
+        raise ValueError("bad WorldSpeech configuration")
+
+    monkeypatch.setattr(worldspeech_tab, "load_config", invalid)
+    app = AppTest.from_file("app/streamlit_app.py").run(timeout=30)
+    assert not app.exception
+    assert any("configuration needs attention" in error.value for error in app.error)
+    assert any(button.label == "▶️ Run pipeline" for button in app.button)
+
+
+def test_stage10_sheet_disable_is_respected(config):
+    import yaml
+    from src.stage10_publish.publish import PublishError
+
+    result = run(config)
+    publish_settings(result["run_dir"])
+    settings_path = Path(result["run_dir"]) / "stage_configs.yaml"
+    settings = yaml.safe_load(settings_path.read_text())
+    settings["publish"]["update_sheet"] = False
+    settings_path.write_text(yaml.safe_dump(settings))
+    drive, sheets = google(config)
+    with pytest.raises(PublishError, match="Enable update_sheet"):
+        pipeline.publish_approved(
+            Path(result["run_dir"]), approved=True, drive_store=drive, sheets_client=sheets
+        )
+    assert drive.uploaded == sheets.appends == []

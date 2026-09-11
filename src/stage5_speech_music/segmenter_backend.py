@@ -38,6 +38,12 @@ class InaSpeechMusicBackend:
         # input-shape mismatch.  Setting this env var before import forces
         # TF to use the tf-keras compat package (Keras 2 API) instead.
         os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+        # Streamlit keeps the model alive in a long-running script process.
+        # Limiting TensorFlow's CPU pools avoids an occasional macOS thread
+        # pool deadlock on the first inference in that process.
+        os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
+        os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
 
         # inaSpeechSegmenter calls `numpy.lib.pad()` which was removed in
         # NumPy 2.0 (it was always just an alias for `numpy.pad`).  Shim it
@@ -52,6 +58,11 @@ class InaSpeechMusicBackend:
         # Configure TensorFlow to use GPU memory growth if a GPU is available.
         # Note: On Apple Silicon, this requires `tensorflow-metal` to be installed.
         import tensorflow as tf
+        try:
+            tf.config.threading.set_intra_op_parallelism_threads(1)
+            tf.config.threading.set_inter_op_parallelism_threads(1)
+        except RuntimeError:
+            pass
         gpus = tf.config.list_physical_devices('GPU')
         if gpus:
             try:
