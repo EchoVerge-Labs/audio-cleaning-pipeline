@@ -182,6 +182,7 @@ def render():
         record_value = record_field.empty()
         indexed_value = indexed_field.empty()
         elapsed_value = elapsed_field.empty()
+        diagnostic_value = st.empty()
         started_at = time.monotonic()
         stage_order = ["intake", "format"]
         if config["speech_validation"]:
@@ -210,7 +211,24 @@ def render():
             records = values.get("records")
             record_value.metric("Records", record or records or 0)
             indexed_value.metric("Corpus indexed", values.get("records", 0) if stage == "corpus_index" else "-")
-            elapsed_value.metric("Elapsed", f"{time.monotonic() - started_at:.0f}s")
+            elapsed_value.metric("Run elapsed", f"{time.monotonic() - started_at:.0f}s")
+            details = values.get("diarization_details")
+            if stage == "diarization" and details:
+                with diagnostic_value.container():
+                    device = details.get("device", "waiting for model")
+                    phase = details.get("phase", "starting").replace("_", " ")
+                    st.caption(f"Diarization device: {device} | {phase}")
+                    if "backend_s" in details:
+                        st.caption(
+                            f"Model load: {details.get('model_load_s', 0):.2f}s | "
+                            f"Last clip backend: {details['backend_s']:.2f}s | "
+                            f"Checkpoint: {details.get('cache_s', 0):.3f}s | "
+                            f"Audio seconds / processing second: {details.get('audio_seconds_per_second', 0):.2f}"
+                        )
+                    with st.expander("Diarization runtime details"):
+                        st.json(details)
+            elif stage != "diarization":
+                diagnostic_value.empty()
             if stage in stage_order:
                 stage_index = stage_order.index(stage)
                 fraction = stage_index / len(stage_order)

@@ -16,6 +16,7 @@ import tempfile
 import uuid
 from contextlib import closing
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import soundfile as sf
@@ -256,6 +257,15 @@ def diarize(manifest, config, run_dir, settings, backend=None, progress=None):
     output = Path(settings["output_manifest_path"])
     cache = RecordCache(run_dir, "diarization", settings)
     records = {record["local_path"]: record for record in read_manifest(manifest)}
+    record_numbers = {path: index for index, path in enumerate(records, start=1)}
+    details = {"phase": "starting", "device": "not loaded", "model_load_s": 0.0}
+    totals = {"backend_s": 0.0, "audio_s": 0.0, "inferred_clips": 0}
+
+    def report(stage, values):
+        if progress:
+            started = perf_counter()
+            progress(stage, {**values, "diarization_details": dict(details)})
+            details["previous_progress_s"] = perf_counter() - started
 
     def infer(path):
         nonlocal backend
@@ -264,22 +274,61 @@ def diarize(manifest, config, run_dir, settings, backend=None, progress=None):
                 PyannoteDiarizationBackend,
             )
 
+            details["phase"] = "loading_model"
+            report("diarization", {"record": record_numbers[str(path)] - 1, "state": "running"})
+            started = perf_counter()
             backend = PyannoteDiarizationBackend(
                 model_source=settings["model_source"],
                 hf_token_path=Path(settings["hf_token_path"]),
             )
-        return backend.diarize(path)
+            details["model_load_s"] = perf_counter() - started
+        details.update(getattr(backend, "runtime_details", {}))
+        details["phase"] = "inference"
+        if totals["inferred_clips"] == 0:
+            report("diarization", {"record": record_numbers[str(path)] - 1, "state": "running"})
+        started = perf_counter()
+        try:
+            return backend.diarize(path)
+        finally:
+            details["backend_s"] = perf_counter() - started
 
     class CachedDiarization:
         def diarize(self, path):
-            return cache.call(records[str(path)], lambda: infer(path))
+            details.update(
+                cache_hit=True, backend_s=0.0, audio_load_s=None, inference_s=None,
+                audio_duration_s=records[str(path)].get("duration_s") or 0,
+            )
+            started = perf_counter()
+            operation_s = 0.0
+
+            def timed_infer():
+                nonlocal operation_s
+                details["cache_hit"] = False
+                before = perf_counter()
+                try:
+                    return infer(path)
+                finally:
+                    operation_s = perf_counter() - before
+
+            result = cache.call(records[str(path)], timed_infer)
+            details["cache_s"] = max(0.0, perf_counter() - started - operation_s)
+            details["phase"] = "cached" if details["cache_hit"] else "complete"
+            if not details["cache_hit"]:
+                details.update(getattr(backend, "last_timing", {}))
+                totals["backend_s"] += details["backend_s"]
+                totals["audio_s"] += details.get("audio_duration_s", records[str(path)].get("duration_s", 0))
+                totals["inferred_clips"] += 1
+            if totals["backend_s"] > 0:
+                details["audio_seconds_per_second"] = totals["audio_s"] / totals["backend_s"]
+                details["inference_clips_per_second"] = totals["inferred_clips"] / totals["backend_s"]
+            return result
 
     settings = {
         **settings,
         "output_manifest_path": str(output.with_suffix(".pending.jsonl")),
     }
     result = stage7.process(
-        manifest, settings, diarization_backend=CachedDiarization(), progress=progress
+        manifest, settings, diarization_backend=CachedDiarization(), progress=report
     )
     Path(settings["output_manifest_path"]).replace(output)
     if progress:

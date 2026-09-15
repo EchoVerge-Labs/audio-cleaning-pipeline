@@ -844,6 +844,84 @@ def test_resume_diarization_ignores_partial_manifest(config, tmp_path):
     assert all(r["speaker_count"] == 1 for r in read_manifest(Path(result["manifest"])))
 
 
+def test_diarization_reports_backend_and_checkpoint_time_separately(tmp_path, monkeypatch):
+    from src.worldspeech.checkpoints import RecordCache
+    from src.worldspeech.io import write_manifest
+
+    clock = [0.0]
+    monkeypatch.setattr(pipeline, "perf_counter", lambda: clock[0])
+
+    class SlowCache(RecordCache):
+        def call(self, record, operation):
+            clock[0] += 0.1
+            result = super().call(record, operation)
+            clock[0] += 0.2
+            return result
+
+    class Backend:
+        runtime_details = {"device": "cuda", "gpu_name": "Test GPU"}
+        calls = 0
+
+        def diarize(self, path):
+            self.calls += 1
+            clock[0] += 2
+            return [(0, 30, "speaker")]
+
+    monkeypatch.setattr(pipeline, "RecordCache", SlowCache)
+    audio = tmp_path / "clip.wav"
+    audio.touch()
+    manifest = write_manifest(tmp_path / "input.jsonl", [{"local_path": str(audio), "duration_s": 30}])
+    settings = pipeline.stage7.load_config(None)
+    settings.update(output_manifest_path=str(tmp_path / "out.jsonl"), dropped_log_path=str(tmp_path / "drops.jsonl"))
+    events = []
+
+    def report(stage, values):
+        events.append(values)
+        clock[0] += 0.5  # Slow UI/state write must not be counted as inference.
+
+    backend = Backend()
+    pipeline.diarize(manifest, {}, tmp_path, settings, backend=backend, progress=report)
+    details = [event["diarization_details"] for event in events if "diarization_details" in event][-1]
+    assert details["device"] == "cuda"
+    assert details["backend_s"] == 2
+    assert details["cache_s"] == pytest.approx(0.3)
+    assert details["previous_progress_s"] == 0.5
+    assert details["audio_seconds_per_second"] == 15
+    events.clear()
+    pipeline.diarize(manifest, {}, tmp_path, settings, backend=backend, progress=report)
+    details = [event["diarization_details"] for event in events if "diarization_details" in event][-1]
+    assert details["cache_hit"] is True
+    assert details["backend_s"] == 0
+    assert details["device"] == "not loaded"
+    assert backend.calls == 1
+
+
+def test_streamlit_shows_diarization_device_and_timings(config, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    from app import worldspeech_tab
+
+    monkeypatch.setattr(worldspeech_tab, "load_config", lambda: copy.deepcopy(config))
+
+    def diagnostic_run(*args, progress, **kwargs):
+        progress("diarization", {
+            "record": 8, "state": "running", "diarization_details": {
+                "device": "cuda:0", "phase": "complete", "model_load_s": 30,
+                "backend_s": 0.25, "cache_s": 0.003, "audio_seconds_per_second": 120,
+            },
+        })
+        raise RuntimeError("End of diagnostic test")
+
+    monkeypatch.setattr(worldspeech_tab, "run_pipeline", diagnostic_run)
+    app = AppTest.from_file("app/streamlit_app.py").run(timeout=30)
+    app.checkbox(key="ws_diarization").check()
+    app.button(key="ws_run").click().run(timeout=30)
+    assert not app.exception
+    assert any("Diarization device: cuda:0" in item.value for item in app.caption)
+    assert any("Last clip backend: 0.25s" in item.value for item in app.caption)
+    assert any(metric.label == "Run elapsed" for metric in app.metric)
+
+
 def test_resume_dedup_rebuilds_comparisons_without_duplicate_drops(
     config, tmp_path, monkeypatch
 ):

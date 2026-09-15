@@ -168,3 +168,50 @@ def test_supports_the_4x_diarizeoutput_wrapper(clip):
 
     # 3.x returns the Annotation directly, 4.x wraps it -- both must work.
     assert _backend(WrappingPipeline()).diarize(clip) == [(0.0, 1.0, "SPEAKER_00")]
+
+
+def test_timing_separates_audio_loading_from_inference(clip, monkeypatch):
+    from src.stage7_speaker_diarization import diarization_backend as module
+
+    clock = iter([1.0, 3.0, 8.0])
+    monkeypatch.setattr(module, "perf_counter", lambda: next(clock))
+    backend = _backend(FakePipeline())
+    backend.diarize(clip)
+    assert backend.last_timing == {
+        "audio_load_s": 2.0, "audio_duration_s": 2.0, "inference_s": 5.0,
+    }
+
+
+@pytest.mark.parametrize("cuda,mps,expected", [(True, True, "cuda"), (False, True, "mps"), (False, False, "cpu")])
+def test_reports_the_device_actually_selected(cuda, mps, expected, monkeypatch, tmp_path):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import torch
+
+    from src import compat
+
+    class Pipeline:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            return cls()
+
+        def to(self, device):
+            self.device = device
+            self._segmentation = SimpleNamespace(device=device)
+            self._embedding = SimpleNamespace(device=device)
+            return self
+
+    module = ModuleType("pyannote.audio")
+    module.Pipeline = Pipeline
+    monkeypatch.setitem(sys.modules, "pyannote.audio", module)
+    monkeypatch.setattr(compat, "evict_unloadable_module_proxies", lambda: None)
+    monkeypatch.setattr(compat, "neutralize_speechbrain_lazy_dunders", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "Test GPU")
+    backend = PyannoteDiarizationBackend(hf_token_path=tmp_path / "missing.json")
+    assert str(backend._device) == expected
+    for key in ("device", "pipeline_device", "segmentation_device", "embedding_device"):
+        assert backend.runtime_details[key] == expected
+    assert backend.runtime_details["python"] == sys.executable
