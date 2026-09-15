@@ -943,3 +943,135 @@ def test_streamlit_resume_button_uses_run_id_and_saved_config(
     assert app.session_state.ws_run_dir == str(directory)
     assert any("Processing complete" in message.value for message in app.success)
     assert not (directory / "manifests" / "published.jsonl").exists()
+    app.selectbox(key="ws_restart_stage").select("speech").run()
+    app.button(key="ws_restart_run").click().run(timeout=30)
+    assert not app.exception
+    assert not app.error
+    assert len(calls) == 2
+    assert calls[-1] == ("si_lk", directory, True)
+    assert not (directory / "manifests" / "published.jsonl").exists()
+
+
+@pytest.mark.parametrize("restart_from", pipeline.STAGES)
+def test_restart_completed_run_reruns_only_selected_suffix(config, monkeypatch, restart_from):
+    config["diarization"] = True
+    result = run(config)
+    directory = Path(result["run_dir"])
+    before = {name: (directory / "manifests" / f"{name}.jsonl").read_bytes()
+              for name in pipeline.STAGES}
+    calls = []
+    operations = [(pipeline.intake, "process", "intake"),
+                  (pipeline, "normalize", "format"),
+                  (pipeline, "validate_speech", "speech"),
+                  (pipeline, "tag_language", "language"),
+                  (pipeline, "diarize", "diarization"),
+                  (pipeline.dedup, "process", "dedup")]
+    for module, attribute, stage in operations:
+        original = getattr(module, attribute)
+        def wrapped(*args, _original=original, _stage=stage, **kwargs):
+            calls.append(_stage)
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(module, attribute, wrapped)
+    class OneSpeaker:
+        def diarize(self, path):
+            return [(0, 2, "one")]
+    restarted = pipeline.resume_pipeline(
+        directory, restart_from=restart_from, rows=[source()],
+        speech_backend=Speech(), langid_backend=Language(), diarization_backend=OneSpeaker(),
+    )
+    index = pipeline.STAGES.index(restart_from)
+    assert calls == list(pipeline.STAGES[index:])
+    for name in pipeline.STAGES[:index]:
+        assert (directory / "manifests" / f"{name}.jsonl").read_bytes() == before[name]
+    record = read_manifest(Path(restarted["manifest"]))[0]
+    assert record["speaker_count"] == (1 if index <= 4 else 2)
+    assert pipeline.resume_pipeline(directory) == restarted
+
+
+def test_restart_recovers_all_diarization_drops(config):
+    config["diarization"] = True
+    class MissingDependency:
+        def diarize(self, path):
+            raise ModuleNotFoundError("No module named 'pyannote.audio'")
+    result = run(config, diarization_backend=MissingDependency())
+    directory = Path(result["run_dir"])
+    assert read_manifest(Path(result["manifest"])) == []
+    assert pipeline.resume_pipeline(directory) == result
+    restarted = pipeline.resume_pipeline(directory, restart_from="diarization",
+                                         diarization_backend=Diarization())
+    assert len(read_manifest(Path(restarted["manifest"]))) == 1
+    assert restarted["stages"]["dedup"]["records"] == 1
+    assert (directory / "diarization_dropped.jsonl").read_text() == ""
+
+
+@pytest.mark.parametrize("stage", ["unknown", "diarization"])
+def test_restart_invalid_stage_preserves_completed_run(config, stage):
+    config["diarization"] = False
+    result = run(config)
+    directory = Path(result["run_dir"])
+    with pytest.raises(ValueError, match="unknown or disabled"):
+        pipeline.resume_pipeline(directory, restart_from=stage)
+    assert pipeline.resume_pipeline(directory) == result
+
+
+def test_restart_rejects_changed_upstream_before_reset(config):
+    config["diarization"] = True
+    result = run(config)
+    directory = Path(result["run_dir"])
+    summary = (directory / "summary.json").read_bytes()
+    (directory / "manifests" / "format.jsonl").write_text("")
+    with pytest.raises(ValueError, match="format stage is incomplete or changed"):
+        pipeline.resume_pipeline(directory, restart_from="diarization")
+    assert (directory / "summary.json").read_bytes() == summary
+
+
+def test_restart_cli(config, monkeypatch):
+    from src.worldspeech import __main__ as cli
+    calls = []
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "resume_pipeline", lambda *args, **kwargs: calls.append(kwargs) or {})
+    assert cli.main(["resume", "--run-id", "saved-id", "--restart-from", "diarization"]) == 0
+    assert calls[0]["restart_from"] == "diarization"
+
+
+def test_resume_finishes_interrupted_restart_reset(config, monkeypatch):
+    config["diarization"] = True
+    result = run(config)
+    directory = Path(result["run_dir"])
+    original = pipeline.reset_stage_drops
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("reset interrupted")
+    monkeypatch.setattr(pipeline, "reset_stage_drops", interrupted)
+    with pytest.raises(RuntimeError, match="reset interrupted"):
+        pipeline.resume_pipeline(directory, restart_from="diarization")
+    assert (directory / "restart_pending.json").exists()
+    monkeypatch.setattr(pipeline, "reset_stage_drops", original)
+    result = pipeline.resume_pipeline(directory, diarization_backend=Diarization())
+    assert len(read_manifest(Path(result["manifest"]))) == 1
+    assert not (directory / "restart_pending.json").exists()
+
+
+def test_resume_after_restart_preserves_new_predictions(config):
+    config["diarization"] = True
+    result = run(config, rows=[source("first", seed=1), source("second", seed=2)])
+    directory = Path(result["run_dir"])
+    class InterruptedDiarization:
+        def __init__(self):
+            self.calls = 0
+        def diarize(self, path):
+            self.calls += 1
+            if self.calls == 2:
+                raise KeyboardInterrupt()
+            return [(0, 2, "one")]
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.resume_pipeline(directory, restart_from="diarization",
+                                 diarization_backend=InterruptedDiarization())
+    class CountingDiarization(Diarization):
+        calls = 0
+        def diarize(self, path):
+            self.calls += 1
+            return super().diarize(path)
+    backend = CountingDiarization()
+    result = pipeline.resume_pipeline(directory, diarization_backend=backend)
+    assert backend.calls == 1
+    assert result["stages"]["diarization"]["records"] == 2

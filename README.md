@@ -539,6 +539,23 @@ Resume uses the run's original saved settings, skips completed stages, and
 reuses per-clip normalization results, speech/language/diarization predictions,
 and dedup fingerprints. The unfinished clip is retried. It does not publish.
 
+**Restart from any enabled stage (including completed runs):** enter the run ID,
+select **Restart from stage**, then click **Restart from stage**. The selected
+stage and every later stage rerun with their prediction caches cleared; earlier
+completed stages and audio are reused. This also recovers a run where diarization
+failed and dropped every clip. Fix the missing dependency first. Restart uses the
+saved run settings, rebuilds the review, and does not publish or undo prior uploads.
+
+```bash
+poetry run python -m src.worldspeech resume --run-id 05b50ebd5f76 --restart-from diarization
+```
+
+CLI stages: `intake`, `format`, `speech`, `language`, `diarization`, `dedup`.
+Disabled stages cannot be selected. Python callers can pass `restart_from` to
+`resume_pipeline` or `run_pipeline`; Dagster import config exposes the same field.
+If processing is interrupted after restart, use normal **Resume Run** to retain
+new progress.
+
 Keep the run directory, source/cache audio, and normalized audio on the same
 machine at their original paths. `run_state.json` records the current stage
 and progress; `checkpoints.sqlite3` holds committed clip results. Only one

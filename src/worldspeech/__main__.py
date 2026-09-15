@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .config import DEFAULT_CONFIG_PATH, load_config
 from .intake import inspect_dataset, process
-from .pipeline import publish_approved, resume_pipeline, run_pipeline
+from .pipeline import STAGES, publish_approved, resume_pipeline, run_pipeline
 
 
 def main(argv=None):
@@ -24,6 +24,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int)
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--run-id", help="Existing WorldSpeech run ID to resume")
+    parser.add_argument("--restart-from", choices=STAGES, help="With resume, rerun this stage and all later stages")
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--no-reuse-cache", action="store_true")
     parser.add_argument("--date-from")
@@ -32,6 +33,8 @@ def main(argv=None):
     parser.add_argument("--reject-id", action="append", default=[])
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.restart_from and args.action != "resume":
+        parser.error("--restart-from requires resume")
     try:
         if args.action == "resume":
             if bool(args.run_dir) == bool(args.run_id):
@@ -42,7 +45,8 @@ def main(argv=None):
                 else "data/worldspeech/runs"
             )
             result = resume_pipeline(
-                args.run_dir or args.run_id, working_dir=working_dir
+                args.run_dir or args.run_id, working_dir=working_dir,
+                **({"restart_from": args.restart_from} if args.restart_from else {})
             )
             print(json.dumps(result, indent=2))
             return 0

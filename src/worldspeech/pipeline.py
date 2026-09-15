@@ -11,8 +11,10 @@ import hashlib
 import json
 import logging
 import shutil
+import sqlite3
 import tempfile
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,60 @@ from .checkpoints import RecordCache, atomic_text
 from .config import load_config, validate_config
 from .io import log_drop, read_manifest, reset_stage_drops, statistics, write_manifest
 from .workers import predictions
+
+STAGES = ("intake", "format", "speech", "language", "diarization", "dedup")
+
+
+def enabled_stages(config):
+    optional = {
+        "speech": config["speech_validation"],
+        "language": config["language_tagging"],
+        "diarization": config.get("diarization", False),
+        "dedup": config["dedup"]["enabled"],
+    }
+    return [stage for stage in STAGES if stage in ("intake", "format") or optional.get(stage)]
+
+
+def _reset_from_stage(config, run_dir, stage):
+    """Invalidate a suffix under the run lock; replay safely after interruption."""
+    stages = enabled_stages(config)
+    if stage not in stages:
+        raise ValueError(f"Restart stage {stage!r} is unknown or disabled in this run")
+    state_path = run_dir / "run_state.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {"completed": {}}
+    for earlier in stages[:stages.index(stage)]:
+        manifest = run_dir / "manifests" / f"{earlier}.jsonl"
+        if (not manifest.is_file() or
+                hashlib.sha256(manifest.read_bytes()).hexdigest() != state["completed"].get(earlier)):
+            raise ValueError(f"Cannot restart: saved {earlier} stage is incomplete or changed")
+        for record in read_manifest(manifest):
+            if not Path(record["local_path"]).is_file():
+                raise FileNotFoundError(f"Saved {earlier} audio is missing: {record['local_path']}")
+    affected = STAGES[STAGES.index(stage):]
+    # Persist intent before invalidation so ordinary Resume can finish a reset.
+    pending = run_dir / "restart_pending.json"
+    atomic_text(pending, json.dumps({"stage": stage}))
+    (run_dir / "summary.json").unlink(missing_ok=True)
+    (run_dir / "manifests" / "review.jsonl").unlink(missing_ok=True)
+    drops = dict(zip(STAGES, ("worldspeech_intake", stage3.STAGE_NAME,
+                             stage5.STAGE_NAME, stage6.STAGE_NAME,
+                             stage7.STAGE_NAME, "stage8_dedup_segment")))
+    for name in affected:
+        for suffix in (".jsonl", ".pending.jsonl"):
+            (run_dir / "manifests" / f"{name}{suffix}").unlink(missing_ok=True)
+        state["completed"].pop(name, None)
+        reset_stage_drops(config, run_dir, drops[name])
+    if "diarization" in affected:
+        (run_dir / "diarization_dropped.jsonl").unlink(missing_ok=True)
+    reset_stage_drops(config, run_dir, "worldspeech_review")
+    database = run_dir / "checkpoints.sqlite3"
+    if database.exists():
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.executemany("DELETE FROM results WHERE stage=?",
+                                   [("dedup_fingerprint" if name == "dedup" else name,)
+                                    for name in affected])
+    atomic_text(state_path, json.dumps({"completed": state["completed"]}, indent=2))
+    pending.unlink()
 
 
 def stage_configs(config, run_dir):
@@ -263,9 +319,12 @@ def run_pipeline(
     drive_store=None,
     progress=None,
     resume: bool = False,
+    restart_from: str | None = None,
 ) -> dict[str, Any]:
     from filelock import FileLock, Timeout
 
+    if restart_from is not None:
+        resume = True
     if resume and run_dir is None:
         raise ValueError("Resuming requires an existing run directory")
     run_dir = Path(run_dir or Path(config["paths"]["working_dir"]) / uuid.uuid4().hex[:12]).resolve()
@@ -292,6 +351,7 @@ def run_pipeline(
             drive_store,
             progress,
             resume,
+            restart_from,
         )
     finally:
         lock.release()
@@ -307,9 +367,15 @@ def _run_pipeline(
     drive_store,
     progress,
     resume,
+    restart_from,
 ):
     if resume:
         config = load_config(run_dir / "config.yaml")
+        pending = run_dir / "restart_pending.json"
+        if pending.exists():
+            _reset_from_stage(config, run_dir, json.loads(pending.read_text())["stage"])
+        if restart_from is not None:
+            _reset_from_stage(config, run_dir, restart_from)
         summary_path = run_dir / "summary.json"
         if summary_path.exists():
             summary = json.loads(summary_path.read_text(encoding="utf-8"))

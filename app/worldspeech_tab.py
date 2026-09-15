@@ -14,7 +14,12 @@ from yaml import YAMLError
 from src.worldspeech.config import genres, load_config
 from src.worldspeech.intake import inspect_dataset
 from src.worldspeech.io import read_manifest
-from src.worldspeech.pipeline import publish_approved, resolve_run_dir, run_pipeline
+from src.worldspeech.pipeline import (
+    enabled_stages,
+    publish_approved,
+    resolve_run_dir,
+    run_pipeline,
+)
 
 
 def render():
@@ -122,6 +127,22 @@ def render():
         placeholder="e.g. a1b2c3d4e5f6",
         key="ws_resume",
     ).strip()
+    restart_options = []
+    if resume_value:
+        try:
+            saved_run = resolve_run_dir(resume_value, config["paths"]["working_dir"])
+            restart_options = enabled_stages(load_config(saved_run / "config.yaml"))
+        except (OSError, ValueError, KeyError, YAMLError):
+            pass
+    restart_from = st.selectbox(
+        "Restart from stage", restart_options or ["intake"],
+        disabled=not restart_options, key="ws_restart_stage",
+    )
+    st.caption("Restart reruns the selected stage and all later stages using saved settings, "
+               "including completed runs. Earlier results are reused; review is rebuilt.")
+    restart_clicked = st.button(
+        "Restart from stage", disabled=not restart_options, key="ws_restart_run"
+    )
     resume_col, review_col = st.columns(2)
     resume_clicked = resume_col.button(
         "Resume Run", disabled=not resume_value, key="ws_resume_run"
@@ -130,10 +151,10 @@ def render():
         "Open review", disabled=not resume_value, key="ws_open_review"
     )
     selected_run = None
-    if resume_clicked or open_review:
+    if resume_clicked or restart_clicked or open_review:
         try:
             selected_run = resolve_run_dir(resume_value, config["paths"]["working_dir"])
-            if resume_clicked:
+            if resume_clicked or restart_clicked:
                 config = load_config(selected_run / "config.yaml")
             elif (selected_run / "summary.json").is_file():
                 st.session_state.ws_run_dir = str(selected_run)
@@ -144,7 +165,8 @@ def render():
         except (OSError, ValueError, KeyError, YAMLError) as exc:
             st.error(f"Cannot open WorldSpeech run: {exc}")
             resume_clicked = False
-    if run_clicked or resume_clicked:
+            restart_clicked = False
+    if run_clicked or resume_clicked or restart_clicked:
         selected_run = (
             selected_run
             or (Path(config["paths"]["working_dir"]) / uuid.uuid4().hex[:12]).resolve()
@@ -207,7 +229,8 @@ def render():
                     config,
                     selected_run,
                     progress=update_progress,
-                    resume=resume_clicked,
+                    resume=resume_clicked or restart_clicked,
+                    restart_from=restart_from if restart_clicked else None,
                 )
             progress_bar.progress(1.0, text="WorldSpeech pipeline complete")
             st.session_state.ws_run_dir = result["run_dir"]
