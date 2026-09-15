@@ -16,6 +16,7 @@ class ImportConfig(Config):
     config_path: str = "configs/worldspeech.yaml"
     language_config: str = "si_lk"
     run_dir: str = ""
+    resume: bool = False
 
 
 class PublishConfig(Config):
@@ -31,6 +32,7 @@ def import_worldspeech(context: OpExecutionContext, config: ImportConfig):
     summary = run_pipeline(
         settings,
         Path(config.run_dir) if config.run_dir else None,
+        resume=config.resume,
         progress=lambda stage, values: context.log.info(f"{stage}: {values}"),
     )
     context.add_output_metadata({"run_dir": summary["run_dir"], "manifest": summary["manifest"]})

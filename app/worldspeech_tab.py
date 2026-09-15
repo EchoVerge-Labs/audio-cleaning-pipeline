@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import time
+import uuid
 from pathlib import Path
 
 import streamlit as st
@@ -13,7 +14,7 @@ from yaml import YAMLError
 from src.worldspeech.config import genres, load_config
 from src.worldspeech.intake import inspect_dataset
 from src.worldspeech.io import read_manifest
-from src.worldspeech.pipeline import publish_approved, run_pipeline
+from src.worldspeech.pipeline import publish_approved, resolve_run_dir, run_pipeline
 
 
 def render():
@@ -113,7 +114,46 @@ def render():
             st.json(result)
         except Exception as exc:
             st.error(f"Dataset inspection failed: {exc}")
-    if run_col.button("Run WorldSpeech Pipeline", type="primary", key="ws_run"):
+    run_clicked = run_col.button(
+        "Run WorldSpeech Pipeline", type="primary", key="ws_run"
+    )
+    resume_value = st.text_input(
+        "WorldSpeech run ID or directory",
+        placeholder="e.g. a1b2c3d4e5f6",
+        key="ws_resume",
+    ).strip()
+    resume_col, review_col = st.columns(2)
+    resume_clicked = resume_col.button(
+        "Resume Run", disabled=not resume_value, key="ws_resume_run"
+    )
+    open_review = review_col.button(
+        "Open review", disabled=not resume_value, key="ws_open_review"
+    )
+    selected_run = None
+    if resume_clicked or open_review:
+        try:
+            selected_run = resolve_run_dir(resume_value, config["paths"]["working_dir"])
+            if resume_clicked:
+                config = load_config(selected_run / "config.yaml")
+            elif (selected_run / "summary.json").is_file():
+                st.session_state.ws_run_dir = str(selected_run)
+            else:
+                st.error(
+                    "This run is unfinished. Use Resume Run to continue processing."
+                )
+        except (OSError, ValueError, KeyError, YAMLError) as exc:
+            st.error(f"Cannot open WorldSpeech run: {exc}")
+            resume_clicked = False
+    if run_clicked or resume_clicked:
+        selected_run = (
+            selected_run
+            or (Path(config["paths"]["working_dir"]) / uuid.uuid4().hex[:12]).resolve()
+        )
+        st.session_state.ws_last_run_dir = str(selected_run)
+        st.info(
+            f"Run ID: `{selected_run.name}` — save this ID to resume after an interruption."
+        )
+        st.caption(str(selected_run))
         progress_bar = st.progress(0, text="Starting WorldSpeech pipeline...")
         stage_field, record_field, indexed_field, elapsed_field = st.columns(4)
         stage_value = stage_field.empty()
@@ -164,7 +204,10 @@ def render():
         try:
             with st.spinner("Processing WorldSpeech…"):
                 result = run_pipeline(
-                    config, progress=update_progress
+                    config,
+                    selected_run,
+                    progress=update_progress,
+                    resume=resume_clicked,
                 )
             progress_bar.progress(1.0, text="WorldSpeech pipeline complete")
             st.session_state.ws_run_dir = result["run_dir"]
@@ -172,12 +215,10 @@ def render():
         except Exception as exc:
             progress_bar.progress(1.0, text="WorldSpeech pipeline stopped")
             st.error(f"WorldSpeech processing stopped: {exc}. Check the working directory and dropped log.")
-    resume = st.text_input("Open an existing WorldSpeech run directory", key="ws_resume")
-    if st.button("Open review", disabled=not resume, key="ws_open_review"):
-        if (Path(resume) / "summary.json").is_file():
-            st.session_state.ws_run_dir = resume
-        else:
-            st.error("That directory has no completed WorldSpeech summary.json.")
+    if st.session_state.get("ws_last_run_dir"):
+        st.caption(
+            f"Last processing run: {Path(st.session_state.ws_last_run_dir).name}"
+        )
     if not st.session_state.get("ws_run_dir"):
         return
     run_dir = Path(st.session_state.ws_run_dir)

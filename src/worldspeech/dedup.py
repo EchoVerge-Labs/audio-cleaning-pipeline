@@ -16,6 +16,7 @@ from src.stage3_format_loudness.format_loudness import _ffmpeg_convert
 from src.stage8_dedup_segment import dedup_segment as stage8
 from src.stage8_dedup_segment.fingerprint import compute_fingerprint
 
+from .checkpoints import RecordCache
 from .io import log_drop, read_manifest, write_manifest
 
 _POPCOUNT = np.array([i.bit_count() for i in range(256)], dtype=np.uint8)
@@ -193,6 +194,9 @@ def process(
         Path(config["dedup"]["index_path"]), settings, format_config["target_sample_rate"]
     )
     language = config["dataset"]["languages"][config["dataset"]["language_config"]]["language"]
+    cache = RecordCache(
+        run_dir, "dedup_fingerprint", {"settings": settings, "format": format_config}
+    )
     try:
         reference_keys = (
             sync_references(index, config, format_config, publish_config, language, store, progress)
@@ -204,7 +208,12 @@ def process(
             if progress:
                 progress("dedup", {"record": position, "state": "running"})
             try:
-                values = fingerprint(Path(record["local_path"]), settings, format_config)
+                values = cache.call(
+                    record,
+                    lambda record=record: fingerprint(
+                        Path(record["local_path"]), settings, format_config
+                    ),
+                )
             except (OSError, RuntimeError, ValueError) as exc:
                 log_drop(config, run_dir, record, stage8.STAGE_NAME, "fingerprinting_failed", detail=str(exc))
                 continue

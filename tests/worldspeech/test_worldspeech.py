@@ -560,8 +560,9 @@ def test_streamlit_tab_and_defaults():
 
 
 def test_invalid_worldspeech_config_leaves_youtube_ui_available(monkeypatch):
-    from app import worldspeech_tab
     from streamlit.testing.v1 import AppTest
+
+    from app import worldspeech_tab
 
     def invalid():
         raise ValueError("bad WorldSpeech configuration")
@@ -589,3 +590,356 @@ def test_stage10_sheet_disable_is_respected(config):
             Path(result["run_dir"]), approved=True, drive_store=drive, sheets_client=sheets
         )
     assert drive.uploaded == sheets.appends == []
+
+
+class InterruptedSpeech:
+    def __init__(self, fail_at=3):
+        self.calls = []
+        self.fail_at = fail_at
+
+    def segment(self, path):
+        self.calls.append(str(path))
+        if len(self.calls) == self.fail_at:
+            raise RuntimeError("simulated GPU failure")
+        return [("music" if len(self.calls) == 1 else "speech", 0, 2)]
+
+
+def test_resume_speech_reuses_predictions_and_saved_settings(
+    config, tmp_path, monkeypatch
+):
+    directory = tmp_path / "runs" / "interrupted"
+    backend = InterruptedSpeech()
+    config["dedup"]["enabled"] = False
+    with pytest.raises(RuntimeError, match="simulated GPU failure"):
+        run(
+            config,
+            run_dir=directory,
+            rows=[source(str(i), seed=i) for i in range(4)],
+            speech_backend=backend,
+        )
+    assert (directory / "config.yaml").exists()
+    assert not (directory / "manifests" / "speech.jsonl").exists()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Completed stage was repeated")
+
+    monkeypatch.setattr(pipeline.intake, "process", forbidden)
+    monkeypatch.setattr(pipeline, "normalize", forbidden)
+    resumed = InterruptedSpeech(fail_at=99)
+    # New UI/config settings must never alter an existing run.
+    config["speech_validation"] = False
+    result = pipeline.run_pipeline(
+        config,
+        directory,
+        resume=True,
+        speech_backend=resumed,
+        langid_backend=Language(),
+    )
+    assert (
+        resumed.calls
+        == [
+            r["local_path"]
+            for r in read_manifest(directory / "manifests" / "format.jsonl")
+        ][2:]
+    )
+    assert "speech" in result["stages"]
+    assert result["dropped_clips"] == 2
+    assert len(read_manifest(directory / "dropped.jsonl")) == 2
+    assert len(read_manifest(Path(config["paths"]["dropped_log_path"]))) == 2
+    before = (directory / "summary.json").read_bytes()
+    assert pipeline.resume_pipeline(directory) == result
+    assert (directory / "summary.json").read_bytes() == before
+
+
+def test_resume_language_skips_completed_speech(config, tmp_path, monkeypatch):
+    directory = tmp_path / "language-run"
+    config["dedup"]["enabled"] = False
+
+    class InterruptedLanguage:
+        calls = 0
+
+        def classify(self, path, top_k):
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("language interrupted")
+            return [("si", 0.99)]
+
+    with pytest.raises(RuntimeError, match="language interrupted"):
+        run(
+            config,
+            run_dir=directory,
+            rows=[source(str(i)) for i in range(2)],
+            langid_backend=InterruptedLanguage(),
+        )
+    monkeypatch.setattr(
+        pipeline, "validate_speech", lambda *a: pytest.fail("Repeated speech stage")
+    )
+    backend = InterruptedLanguage()
+    result = pipeline.resume_pipeline(directory, langid_backend=backend)
+    assert backend.calls == 1
+    assert result["stages"]["language"]["records"] == 2
+
+
+def test_resume_normalization_reuses_finished_audio(config, tmp_path, monkeypatch):
+    directory = tmp_path / "format-run"
+    config.update(speech_validation=False, language_tagging=False)
+    config["dedup"]["enabled"] = False
+    original = pipeline.stage3._ffmpeg_convert
+    calls = []
+
+    def interrupted(path, *args):
+        calls.append(path)
+        if len(calls) == 2:
+            raise KeyboardInterrupt()
+        return original(path, *args)
+
+    monkeypatch.setattr(pipeline.stage3, "_ffmpeg_convert", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run(config, run_dir=directory, rows=[source(str(i), seed=i) for i in range(3)])
+    finished = next((directory / "audio").glob("*.wav"))
+    stamp = finished.stat().st_mtime_ns
+    calls.clear()
+
+    def counted(path, *args):
+        calls.append(path)
+        return original(path, *args)
+
+    monkeypatch.setattr(pipeline.stage3, "_ffmpeg_convert", counted)
+    result = pipeline.resume_pipeline(directory)
+    assert len(calls) == 2
+    assert finished.stat().st_mtime_ns == stamp
+    assert result["processed_hours"] > 0
+    assert result["dropped_clips"] == 0
+
+
+def test_resume_legacy_speech_run_without_checkpoints(config, tmp_path, monkeypatch):
+    directory = tmp_path / "legacy-run"
+    config["dedup"]["enabled"] = False
+    with pytest.raises(RuntimeError):
+        run(config, run_dir=directory, speech_backend=InterruptedSpeech(fail_at=1))
+    (directory / "run_state.json").unlink()
+    (directory / "checkpoints.sqlite3").unlink()
+    monkeypatch.setattr(
+        pipeline, "normalize", lambda *a: pytest.fail("Repeated legacy normalization")
+    )
+    result = pipeline.resume_pipeline(
+        directory, speech_backend=Speech(), langid_backend=Language()
+    )
+    assert result["stages"]["speech"]["records"] == 1
+
+
+def test_resume_rejects_modified_manifest_and_active_run(config, tmp_path):
+    from filelock import FileLock
+
+    directory = tmp_path / "protected-run"
+    with pytest.raises(RuntimeError):
+        run(config, run_dir=directory, speech_backend=InterruptedSpeech(fail_at=1))
+    with (
+        FileLock(str(directory / ".run.lock")),
+        pytest.raises(RuntimeError, match="already running"),
+    ):
+        pipeline.resume_pipeline(directory)
+    manifest = directory / "manifests" / "format.jsonl"
+    manifest.write_text("")
+    with pytest.raises(ValueError, match="manifest is missing or changed"):
+        pipeline.resume_pipeline(directory)
+
+
+def test_resume_after_abrupt_process_exit(config, tmp_path):
+    import subprocess
+    import sys
+
+    directory = tmp_path / "aborted-run"
+    config["dedup"]["enabled"] = False
+    with pytest.raises(RuntimeError):
+        run(
+            config,
+            run_dir=directory,
+            rows=[source(str(i), seed=i) for i in range(4)],
+            speech_backend=InterruptedSpeech(fail_at=1),
+        )
+    code = """
+import os
+import sys
+from src.worldspeech.pipeline import resume_pipeline
+class Speech:
+    calls = 0
+    def segment(self, path):
+        self.calls += 1
+        if self.calls == 3:
+            os._exit(134)
+        return [("speech", 0, 2)]
+resume_pipeline(sys.argv[1], speech_backend=Speech())
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", code, str(directory)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert process.returncode == 134, process.stderr
+    backend = InterruptedSpeech(fail_at=99)
+    result = pipeline.resume_pipeline(
+        directory, speech_backend=backend, langid_backend=Language()
+    )
+    assert len(backend.calls) == 2
+    assert result["stages"]["speech"]["records"] == 3
+
+
+def test_resume_cli_by_id(config, tmp_path, monkeypatch, capsys):
+    from src.worldspeech import __main__ as cli
+
+    calls = []
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(
+        cli,
+        "resume_pipeline",
+        lambda identifier, **kw: calls.append((identifier, kw)) or {"ok": True},
+    )
+    assert cli.main(["resume", "--run-id", "saved-id"]) == 0
+    assert calls == [("saved-id", {"working_dir": config["paths"]["working_dir"]})]
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+    with pytest.raises(SystemExit):
+        cli.main(["resume"])
+
+
+def test_resume_missing_run_does_not_create_directory(tmp_path):
+    missing = tmp_path / "missing"
+    with pytest.raises(ValueError, match="No saved WorldSpeech run"):
+        pipeline.resume_pipeline(missing)
+    assert not missing.exists()
+
+
+def test_resume_diarization_ignores_partial_manifest(config, tmp_path):
+    directory = tmp_path / "diarization-run"
+    config.update(speech_validation=False, language_tagging=False, diarization=True)
+    config["dedup"]["enabled"] = False
+
+    class InterruptedDiarization:
+        def __init__(self, fail_at):
+            self.calls = 0
+            self.fail_at = fail_at
+
+        def diarize(self, path):
+            self.calls += 1
+            if self.calls == self.fail_at:
+                raise KeyboardInterrupt()
+            return [(0, 2, "SPEAKER_00")]
+
+    with pytest.raises(KeyboardInterrupt):
+        run(
+            config,
+            run_dir=directory,
+            rows=[source(str(i)) for i in range(3)],
+            diarization_backend=InterruptedDiarization(3),
+        )
+    assert not (directory / "manifests" / "diarization.jsonl").exists()
+    # Simulate an older stage7 writer leaving a partial final manifest.
+    (directory / "manifests" / "diarization.jsonl").write_text('{"partial":')
+    backend = InterruptedDiarization(99)
+    result = pipeline.resume_pipeline(directory, diarization_backend=backend)
+    assert backend.calls == 1
+    assert result["stages"]["diarization"]["records"] == 3
+    assert all(r["speaker_count"] == 1 for r in read_manifest(Path(result["manifest"])))
+
+
+def test_resume_dedup_rebuilds_comparisons_without_duplicate_drops(
+    config, tmp_path, monkeypatch
+):
+    directory = tmp_path / "dedup-run"
+    config.update(speech_validation=False, language_tagging=False)
+    original = dedup.fingerprint
+    calls = []
+
+    def interrupted(path, *args):
+        calls.append(path)
+        if len(calls) == 3:
+            raise KeyboardInterrupt()
+        return original(path, *args)
+
+    monkeypatch.setattr(dedup, "fingerprint", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run(config, run_dir=directory, rows=[source(str(i)) for i in range(3)])
+    calls.clear()
+    result = pipeline.resume_pipeline(directory)
+    assert len(calls) == 1
+    assert result["duplicate_clips"] == 2
+    assert result["stages"]["dedup"]["records"] == 1
+    assert len(read_manifest(directory / "dropped.jsonl")) == 2
+    assert len(read_manifest(Path(config["paths"]["dropped_log_path"]))) == 2
+
+
+def test_resume_intake_replays_selection_and_reuses_inputs(
+    config, tmp_path, monkeypatch
+):
+    directory = tmp_path / "intake-run"
+    config.update(speech_validation=False, language_tagging=False)
+    config["dedup"]["enabled"] = False
+    original = intake.materialize_audio
+    rows = [source(str(i)) for i in range(3)]
+    count = 0
+
+    def interrupted(*args):
+        nonlocal count
+        count += 1
+        if count == 2:
+            raise KeyboardInterrupt()
+        return original(*args)
+
+    monkeypatch.setattr(intake, "materialize_audio", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run(config, run_dir=directory, rows=rows)
+    assert (directory / "config.yaml").exists()
+    finished = next((directory / "inputs").iterdir())
+    stamp = finished.stat().st_mtime_ns
+    result = pipeline.resume_pipeline(directory, rows=rows)
+    assert result["source_records"] == 3
+    assert finished.stat().st_mtime_ns == stamp
+
+
+def test_streamlit_resume_button_uses_run_id_and_saved_config(
+    config, tmp_path, monkeypatch
+):
+    from streamlit.testing.v1 import AppTest
+
+    from app import worldspeech_tab
+
+    directory = tmp_path / "runs" / "ui-run"
+    config["dedup"]["enabled"] = False
+    with pytest.raises(RuntimeError):
+        run(config, run_dir=directory, speech_backend=InterruptedSpeech(fail_at=1))
+    original_load = worldspeech_tab.load_config
+    monkeypatch.setattr(
+        worldspeech_tab,
+        "load_config",
+        lambda path=None: (
+            copy.deepcopy(config) if path is None else original_load(path)
+        ),
+    )
+    calls = []
+
+    def resume(settings, run_dir, **kwargs):
+        calls.append(
+            (settings["dataset"]["language_config"], run_dir, kwargs["resume"])
+        )
+        return pipeline.run_pipeline(
+            settings,
+            run_dir,
+            speech_backend=Speech(),
+            langid_backend=Language(),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(worldspeech_tab, "run_pipeline", resume)
+    app = AppTest.from_file("app/streamlit_app.py").run(timeout=30)
+    assert app.button(key="ws_resume_run").disabled
+    app.selectbox(key="ws_language").select("ta_lk")
+    app.text_input(key="ws_resume").set_value("ui-run").run()
+    app.button(key="ws_resume_run").click().run(timeout=30)
+    assert not app.exception
+    assert not app.error
+    assert calls == [("si_lk", directory, True)]
+    assert app.session_state.ws_run_dir == str(directory)
+    assert any("Processing complete" in message.value for message in app.success)
+    assert not (directory / "manifests" / "published.jsonl").exists()

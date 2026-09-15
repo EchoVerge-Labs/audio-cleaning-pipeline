@@ -525,6 +525,26 @@ and `manifests/review.jsonl` are shown; **Open review** reopens a completed run
 after restarting Streamlit. Run settings are frozen for publishing, so changing
 the language controls cannot retarget an already processed run.
 
+**Resume an interrupted run:** save the Run ID shown when processing starts.
+Enter it (or the full run directory) in **WorldSpeech run ID or directory** and
+click **Resume Run**. IDs are looked up under the selected Working directory.
+Resume uses the run's original saved settings, skips completed stages, and
+reuses per-clip normalization results, speech/language/diarization predictions,
+and dedup fingerprints. The unfinished clip is retried. It does not publish.
+
+Keep the run directory, source/cache audio, and normalized audio on the same
+machine at their original paths. `run_state.json` records the current stage
+and progress; `checkpoints.sqlite3` holds committed clip results. Only one
+process can run/resume a given run at a time. An interrupted intake replays its
+saved selection settings and reuses available source files; dedup rebuilds
+comparisons using cached fingerprints. Fix persistent GPU/runtime errors before
+retrying: resume preserves work but does not repair the crashing library.
+
+Older runs can reuse completed intake, format, speech, language, and dedup
+manifests. If an older run crashed during speech validation, that speech stage
+must restart once because it did not save per-clip results. Older unmarked
+diarization manifests are rebuilt because they may contain only partial output.
+
 CLI equivalents, from the repository root:
 
 ```bash
@@ -537,6 +557,11 @@ poetry run python -m src.worldspeech run --language si_lk --target-hours 100 --m
 # Full independent Sinhala and Sri Lankan Tamil imports (new directories).
 poetry run python -m src.worldspeech run --language si_lk --target-hours 100 --run-dir data/worldspeech/runs/sinhala-001
 poetry run python -m src.worldspeech run --language ta_lk --target-hours 100 --run-dir data/worldspeech/runs/tamil-001
+
+# Continue an interrupted run using its saved configuration.
+poetry run python -m src.worldspeech resume --run-id sinhala-001
+# Or specify the existing directory directly:
+poetry run python -m src.worldspeech resume --run-dir data/worldspeech/runs/sinhala-001
 
 # Only after manually reviewing the generated WAVs:
 poetry run python -m src.worldspeech publish --run-dir data/worldspeech/runs/sinhala-001 --approved
@@ -649,6 +674,7 @@ poetry run pytest tests/worldspeech
 ```
 
 `worldspeech_import_job` accepts `config_path`, `language_config` and an optional
-new `run_dir`. `worldspeech_publish_job` requires the completed `run_dir` and
+new `run_dir`. Set `resume: true` with an existing `run_dir` to continue using
+that run's saved settings. `worldspeech_publish_job` requires the completed `run_dir` and
 `approved: true` after review, with optional `rejected_ids`. The import job
 never chains into publishing.

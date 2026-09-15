@@ -9,18 +9,21 @@ from pathlib import Path
 
 from .config import DEFAULT_CONFIG_PATH, load_config
 from .intake import inspect_dataset, process
-from .pipeline import publish_approved, run_pipeline
+from .pipeline import publish_approved, resume_pipeline, run_pipeline
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["inspect", "intake", "run", "publish"])
+    parser.add_argument(
+        "action", choices=["inspect", "intake", "run", "resume", "publish"]
+    )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--language", choices=["si_lk", "ta_lk"])
     parser.add_argument("--target-hours", type=float)
     parser.add_argument("--max-records", type=int)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--run-id", help="Existing WorldSpeech run ID to resume")
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--no-reuse-cache", action="store_true")
     parser.add_argument("--date-from")
@@ -30,6 +33,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
+        if args.action == "resume":
+            if bool(args.run_dir) == bool(args.run_id):
+                parser.error("resume requires exactly one of --run-id or --run-dir")
+            working_dir = (
+                load_config(args.config)["paths"]["working_dir"]
+                if args.run_id
+                else "data/worldspeech/runs"
+            )
+            result = resume_pipeline(
+                args.run_dir or args.run_id, working_dir=working_dir
+            )
+            print(json.dumps(result, indent=2))
+            return 0
         if args.action == "publish":
             if args.run_dir is None:
                 parser.error("publish requires --run-dir")

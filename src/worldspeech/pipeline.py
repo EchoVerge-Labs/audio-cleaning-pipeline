@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import shutil
 import tempfile
 import uuid
@@ -28,8 +29,9 @@ from src.stage7_speaker_diarization.diarization_backend import DiarizationBacken
 from src.stage10_publish import publish as stage10
 
 from . import dedup, intake
+from .checkpoints import RecordCache, atomic_text
 from .config import load_config, validate_config
-from .io import log_drop, read_manifest, statistics, write_manifest
+from .io import log_drop, read_manifest, reset_stage_drops, statistics, write_manifest
 
 
 def stage_configs(config, run_dir):
@@ -55,40 +57,54 @@ def stage_configs(config, run_dir):
 def normalize(manifest, config, run_dir, settings, progress=None):
     output = run_dir / "audio"
     output.mkdir(parents=True, exist_ok=True)
-    kept = []
-    for record in read_manifest(manifest):
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                converted = Path(directory) / "converted.wav"
-                stage3._ffmpeg_convert(
-                    Path(record["local_path"]),
-                    converted,
-                    settings["target_sample_rate"],
-                    settings["target_channels"],
-                    settings["ffmpeg_binary"],
-                )
-                data, rate = sf.read(converted, dtype="float32")
-                result = stage3.measure_and_normalize(
-                    data, rate, settings["target_lufs"], settings["peak_ceiling"]
-                )
-            destination = output / Path(record["local_path"]).name
-            if destination.exists():
-                raise ValueError(f"Refusing to overwrite normalized audio: {destination}")
-            sf.write(destination, result.data, result.sample_rate, format="WAV", subtype="PCM_16")
-            kept.append(
-                {
-                    **record,
-                    "local_path": str(destination.resolve()),
-                    "duration_s": len(result.data) / result.sample_rate,
-                    "sample_rate": result.sample_rate,
-                    "channels": settings["target_channels"],
-                    "pcm_bits": config["audio"]["pcm_bits"],
-                    "input_lufs": float(result.input_lufs),
-                    "output_lufs": float(result.output_lufs),
-                    "gain_db": float(result.gain_db),
-                    "audio_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
-                }
+    cache = RecordCache(run_dir, "format", settings)
+
+    def convert(record):
+        with tempfile.TemporaryDirectory() as directory:
+            converted = Path(directory) / "converted.wav"
+            stage3._ffmpeg_convert(
+                Path(record["local_path"]),
+                converted,
+                settings["target_sample_rate"],
+                settings["target_channels"],
+                settings["ffmpeg_binary"],
             )
+            data, rate = sf.read(converted, dtype="float32")
+            result = stage3.measure_and_normalize(
+                data, rate, settings["target_lufs"], settings["peak_ceiling"]
+            )
+        destination = output / Path(record["local_path"]).name
+        temporary = destination.with_suffix(".pending.wav")
+        sf.write(
+            temporary, result.data, result.sample_rate, format="WAV", subtype="PCM_16"
+        )
+        temporary.replace(destination)
+        return {
+            **record,
+            "local_path": str(destination.resolve()),
+            "duration_s": len(result.data) / result.sample_rate,
+            "sample_rate": result.sample_rate,
+            "channels": settings["target_channels"],
+            "pcm_bits": config["audio"]["pcm_bits"],
+            "input_lufs": float(result.input_lufs),
+            "output_lufs": float(result.output_lufs),
+            "gain_db": float(result.gain_db),
+            "audio_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
+        }
+
+    kept = []
+    for index, record in enumerate(read_manifest(manifest), start=1):
+        if progress:
+            progress(
+                "format",
+                {
+                    "record": index,
+                    "source_dataset_id": record["source_dataset_id"],
+                    "state": "running",
+                },
+            )
+        try:
+            kept.append(cache.call(record, lambda record=record: convert(record)))
         except (stage3.LoudnessError, OSError, ValueError, RuntimeError) as exc:
             log_drop(
                 config,
@@ -111,15 +127,30 @@ def validate_speech(manifest, config, run_dir, backend=None, progress=None):
     # Gender classification is optional metadata and doubles the model work;
     # WorldSpeech defaults to speech validation only unless explicitly enabled.
     detect_gender = config.get("speech", {}).get("detect_gender", False)
-    backend = backend or InaSpeechMusicBackend(
-        vad_engine=settings["vad_engine"], detect_gender=detect_gender
-    )
+    cache = RecordCache(run_dir, "speech", {**settings, "detect_gender": detect_gender})
+
+    def segment(record):
+        nonlocal backend
+        backend = backend or InaSpeechMusicBackend(
+            vad_engine=settings["vad_engine"], detect_gender=detect_gender
+        )
+        return backend.segment(Path(record["local_path"]))
+
     kept = []
     for index, record in enumerate(records, start=1):
         if progress:
-            progress("speech", {"record": index, "state": "running"})
+            progress(
+                "speech",
+                {
+                    "record": index,
+                    "source_dataset_id": record["source_dataset_id"],
+                    "state": "running",
+                },
+            )
         try:
-            ratio, durations = stage5.classify_speech_ratio(backend.segment(Path(record["local_path"])))
+            ratio, durations = stage5.classify_speech_ratio(
+                cache.call(record, lambda record=record: segment(record))
+            )
         except Exception as exc:
             # A broken classifier is an operational failure, not evidence of non-speech.
             raise RuntimeError(f"Speech validation failed for {record['source_dataset_id']}: {exc}") from exc
@@ -154,14 +185,27 @@ def tag_language(manifest, config, run_dir, backend=None, progress=None):
     if not records:
         return write_manifest(run_dir / "manifests" / "language.jsonl", [])
     settings = stage6.load_config(Path(config["stages"]["language_config"]))
-    backend = backend or VoxLingua107Backend(
-        source=settings["model_source"], savedir=settings["model_savedir"]
-    )
+    cache = RecordCache(run_dir, "language", settings)
+
+    def classify(record):
+        nonlocal backend
+        backend = backend or VoxLingua107Backend(
+            source=settings["model_source"], savedir=settings["model_savedir"]
+        )
+        return backend.classify(Path(record["local_path"]), top_k=settings["top_k"])
+
     kept = []
     for index, record in enumerate(records, start=1):
         if progress:
-            progress("language", {"record": index, "state": "running"})
-        scores = backend.classify(Path(record["local_path"]), top_k=settings["top_k"])
+            progress(
+                "language",
+                {
+                    "record": index,
+                    "source_dataset_id": record["source_dataset_id"],
+                    "state": "running",
+                },
+            )
+        scores = cache.call(record, lambda record=record: classify(record))
         tags, reason = stage6.tag_from_scores(
             scores,
             set(settings["target_languages"]),
@@ -189,10 +233,58 @@ def tag_language(manifest, config, run_dir, backend=None, progress=None):
 def diarize(manifest, config, run_dir, settings, backend=None, progress=None):
     """Add speaker count and overlap metadata when diarization is enabled."""
     output = Path(settings["output_manifest_path"])
-    result = stage7.process(manifest, settings, diarization_backend=backend, progress=progress)
+    cache = RecordCache(run_dir, "diarization", settings)
+    records = {record["local_path"]: record for record in read_manifest(manifest)}
+
+    def infer(path):
+        nonlocal backend
+        if backend is None:
+            from src.stage7_speaker_diarization.diarization_backend import (
+                PyannoteDiarizationBackend,
+            )
+
+            backend = PyannoteDiarizationBackend(
+                model_source=settings["model_source"],
+                hf_token_path=Path(settings["hf_token_path"]),
+            )
+        return backend.diarize(path)
+
+    class CachedDiarization:
+        def diarize(self, path):
+            return cache.call(records[str(path)], lambda: infer(path))
+
+    settings = {
+        **settings,
+        "output_manifest_path": str(output.with_suffix(".pending.jsonl")),
+    }
+    result = stage7.process(
+        manifest, settings, diarization_backend=CachedDiarization(), progress=progress
+    )
+    Path(settings["output_manifest_path"]).replace(output)
     if progress:
         progress("diarization", {**result, "state": "done"})
     return output
+
+
+def resolve_run_dir(
+    run_id: str | Path, working_dir: str | Path = "data/worldspeech/runs"
+) -> Path:
+    """A single name is a run ID; paths refer to explicit run directories."""
+    path = Path(run_id)
+    if isinstance(run_id, str) and len(path.parts) == 1 and not path.is_absolute():
+        path = Path(working_dir) / path
+    path = path.resolve()
+    if not (path / "config.yaml").is_file():
+        raise ValueError(f"No saved WorldSpeech run at {path}")
+    return path
+
+
+def resume_pipeline(
+    run_id: str | Path, *, working_dir="data/worldspeech/runs", **kwargs
+):
+    """Continue a run using its original configuration and durable results."""
+    run_dir = resolve_run_dir(run_id, working_dir)
+    return run_pipeline({}, run_dir, resume=True, **kwargs)
 
 
 def run_pipeline(
@@ -205,58 +297,205 @@ def run_pipeline(
     diarization_backend: DiarizationBackend | None = None,
     drive_store=None,
     progress=None,
+    resume: bool = False,
 ) -> dict[str, Any]:
-    config = copy.deepcopy(config)
-    validate_config(config)
+    from filelock import FileLock, Timeout
+
+    if resume and run_dir is None:
+        raise ValueError("Resuming requires an existing run directory")
     run_dir = Path(run_dir or Path(config["paths"]["working_dir"]) / uuid.uuid4().hex[:12]).resolve()
-    run_dir.mkdir(parents=True, exist_ok=False)
-    snapshots = run_dir / "configs"
-    snapshots.mkdir()
-    for key, value in config["stages"].items():
-        source_config = Path(value)
-        if source_config.exists():
-            snapshot = snapshots / f"{key}.yaml"
-            shutil.copyfile(source_config, snapshot)
-            config["stages"][key] = str(snapshot)
-    genre_snapshot = snapshots / "genres.yaml"
-    shutil.copyfile(config["paths"]["genre_config"], genre_snapshot)
-    config["paths"]["genre_config"] = str(genre_snapshot)
-    format_config, diarization_config, publish_config = stage_configs(config, run_dir)
+    if not resume:
+        validate_config(config)
+        run_dir.mkdir(parents=True, exist_ok=False)
+    elif not (run_dir / "config.yaml").is_file():
+        raise ValueError(f"No saved WorldSpeech run at {run_dir}")
+    lock = FileLock(str(run_dir / ".run.lock"))
+    try:
+        lock.acquire(timeout=0)
+    except Timeout as exc:
+        raise RuntimeError(
+            f"WorldSpeech run {run_dir.name} is already running"
+        ) from exc
+    try:
+        return _run_pipeline(
+            config,
+            run_dir,
+            rows,
+            speech_backend,
+            langid_backend,
+            diarization_backend,
+            drive_store,
+            progress,
+            resume,
+        )
+    finally:
+        lock.release()
+
+
+def _run_pipeline(
+    config,
+    run_dir,
+    rows,
+    speech_backend,
+    langid_backend,
+    diarization_backend,
+    drive_store,
+    progress,
+    resume,
+):
+    if resume:
+        config = load_config(run_dir / "config.yaml")
+        summary_path = run_dir / "summary.json"
+        if summary_path.exists():
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            if (
+                hashlib.sha256(Path(summary["manifest"]).read_bytes()).hexdigest()
+                != summary["manifest_sha256"]
+            ):
+                raise ValueError(
+                    "Review manifest changed; refusing to resume a completed run"
+                )
+            return summary
+    else:
+        config = copy.deepcopy(config)
+        snapshots = run_dir / "configs"
+        snapshots.mkdir()
+        for key, value in config["stages"].items():
+            source_config = Path(value)
+            if source_config.exists():
+                snapshot = snapshots / f"{key}.yaml"
+                shutil.copyfile(source_config, snapshot)
+                config["stages"][key] = str(snapshot)
+        genre_snapshot = snapshots / "genres.yaml"
+        shutil.copyfile(config["paths"]["genre_config"], genre_snapshot)
+        config["paths"]["genre_config"] = str(genre_snapshot)
+        atomic_text(run_dir / "config.yaml", yaml.safe_dump(config))
+
+    settings_path = run_dir / "stage_configs.yaml"
+    if resume and settings_path.exists():
+        saved = yaml.safe_load(settings_path.read_text(encoding="utf-8"))
+        format_config, diarization_config, publish_config = (
+            saved["format"],
+            saved["diarization"],
+            saved["publish"],
+        )
+    else:
+        format_config, diarization_config, publish_config = stage_configs(
+            config, run_dir
+        )
+        atomic_text(
+            settings_path,
+            yaml.safe_dump(
+                {
+                    "format": format_config,
+                    "diarization": diarization_config,
+                    "publish": publish_config,
+                }
+            ),
+        )
+    state_path = run_dir / "run_state.json"
+    state = (
+        json.loads(state_path.read_text()) if state_path.exists() else {"completed": {}}
+    )
+    state.update(run_id=run_dir.name, run_dir=str(run_dir))
     results = {}
 
-    def finished(name, manifest):
-        results[name] = statistics(manifest)
+    def report(stage, values):
+        if state.get("stage") != stage:
+            for key in ("record", "source_dataset_id", "records", "hours", "reused"):
+                state.pop(key, None)
+        state.update(stage=stage, **values)
+        atomic_text(state_path, json.dumps(state, indent=2))
+        logging.getLogger(__name__).info(
+            "WorldSpeech %s %s: %s", run_dir.name, stage, values
+        )
         if progress:
-            progress(name, results[name])
+            progress(stage, values)
 
-    manifest = intake.process(config, run_dir, rows, progress)
-    finished("intake", manifest)
-    # Freeze source revision and shared thresholds for review and subsequent publishing.
-    (run_dir / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-    (run_dir / "stage_configs.yaml").write_text(
-        yaml.safe_dump(
-            {"format": format_config, "diarization": diarization_config, "publish": publish_config}
-        ),
-        encoding="utf-8",
+    def execute(name, operation, drop_stage):
+        output = run_dir / "manifests" / f"{name}.jsonl"
+        # Legacy diarization wrote its manifest incrementally; an unmarked
+        # file from that stage may be partial and must never be reused.
+        reusable = output.exists() and (
+            name != "diarization" or name in state["completed"]
+        )
+        if name in state["completed"] and (
+            not output.exists()
+            or hashlib.sha256(output.read_bytes()).hexdigest()
+            != state["completed"][name]
+        ):
+            raise ValueError(
+                f"Saved {name} manifest is missing or changed; refusing unsafe resume"
+            )
+        if not reusable:
+            report(name, {"state": "running", "record": 0})
+            if resume:
+                reset_stage_drops(config, run_dir, drop_stage)
+            output = operation()
+        # Catch missing input/audio files before starting the expensive models.
+        records = read_manifest(output)
+        for record in records:
+            if not Path(record["local_path"]).is_file():
+                raise FileNotFoundError(
+                    f"Saved {name} audio is missing: {record['local_path']}"
+                )
+        results[name] = statistics(output)
+        state["completed"][name] = hashlib.sha256(output.read_bytes()).hexdigest()
+        report(name, {**results[name], "state": "done", "reused": reusable})
+        return output
+
+    def run_intake():
+        if rows is None:
+            intake.resolve_revision(config)
+        # Save the exact dataset revision before streaming or downloading.
+        atomic_text(run_dir / "config.yaml", yaml.safe_dump(config))
+        return intake.process(config, run_dir, rows, report)
+
+    manifest = execute("intake", run_intake, "worldspeech_intake")
+    manifest = execute(
+        "format",
+        lambda: normalize(manifest, config, run_dir, format_config, report),
+        stage3.STAGE_NAME,
     )
-    manifest = normalize(manifest, config, run_dir, format_config, progress)
-    finished("format", manifest)
     if config["speech_validation"]:
-        manifest = validate_speech(manifest, config, run_dir, speech_backend, progress)
-        finished("speech", manifest)
+        manifest = execute(
+            "speech",
+            lambda: validate_speech(manifest, config, run_dir, speech_backend, report),
+            stage5.STAGE_NAME,
+        )
     if config["language_tagging"]:
-        manifest = tag_language(manifest, config, run_dir, langid_backend, progress)
-        finished("language", manifest)
+        manifest = execute(
+            "language",
+            lambda: tag_language(manifest, config, run_dir, langid_backend, report),
+            stage6.STAGE_NAME,
+        )
     if config.get("diarization", False):
-        manifest = diarize(
-            manifest, config, run_dir, diarization_config, diarization_backend, progress
+        manifest = execute(
+            "diarization",
+            lambda: diarize(
+                manifest,
+                config,
+                run_dir,
+                diarization_config,
+                diarization_backend,
+                report,
+            ),
+            stage7.STAGE_NAME,
         )
-        finished("diarization", manifest)
     if config["dedup"]["enabled"]:
-        manifest = dedup.process(
-            manifest, config, run_dir, format_config, publish_config, drive_store, progress
+        manifest = execute(
+            "dedup",
+            lambda: dedup.process(
+                manifest,
+                config,
+                run_dir,
+                format_config,
+                publish_config,
+                drive_store,
+                report,
+            ),
+            "stage8_dedup_segment",
         )
-        finished("dedup", manifest)
     final = write_manifest(run_dir / "manifests" / "review.jsonl", read_manifest(manifest))
     drops = read_manifest(run_dir / "dropped.jsonl") if (run_dir / "dropped.jsonl").exists() else []
     excluded = {"session_not_selected", "target_hours_limit"}
@@ -273,7 +512,8 @@ def run_pipeline(
         "selection_skipped": sum(d["reason"] in excluded for d in drops),
         "manifest_sha256": hashlib.sha256(final.read_bytes()).hexdigest(),
     }
-    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    atomic_text(run_dir / "summary.json", json.dumps(summary, indent=2))
+    report("review", {"state": "done"})
     return summary
 
 
