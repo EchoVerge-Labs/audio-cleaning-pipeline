@@ -21,9 +21,7 @@ import yaml
 
 from src.stage3_format_loudness import format_loudness as stage3
 from src.stage5_speech_music import speech_music as stage5
-from src.stage5_speech_music.segmenter_backend import InaSpeechMusicBackend
 from src.stage6_language_id import language_id as stage6
-from src.stage6_language_id.langid_backend import VoxLingua107Backend
 from src.stage7_speaker_diarization import speaker_diarization as stage7
 from src.stage7_speaker_diarization.diarization_backend import DiarizationBackend
 from src.stage10_publish import publish as stage10
@@ -32,6 +30,7 @@ from . import dedup, intake
 from .checkpoints import RecordCache, atomic_text
 from .config import load_config, validate_config
 from .io import log_drop, read_manifest, reset_stage_drops, statistics, write_manifest
+from .workers import predictions
 
 
 def stage_configs(config, run_dir):
@@ -129,31 +128,12 @@ def validate_speech(manifest, config, run_dir, backend=None, progress=None):
     detect_gender = config.get("speech", {}).get("detect_gender", False)
     cache = RecordCache(run_dir, "speech", {**settings, "detect_gender": detect_gender})
 
-    def segment(record):
-        nonlocal backend
-        backend = backend or InaSpeechMusicBackend(
-            vad_engine=settings["vad_engine"], detect_gender=detect_gender
-        )
-        return backend.segment(Path(record["local_path"]))
-
+    settings = {**settings, "detect_gender": detect_gender}
     kept = []
-    for index, record in enumerate(records, start=1):
-        if progress:
-            progress(
-                "speech",
-                {
-                    "record": index,
-                    "source_dataset_id": record["source_dataset_id"],
-                    "state": "running",
-                },
-            )
-        try:
-            ratio, durations = stage5.classify_speech_ratio(
-                cache.call(record, lambda record=record: segment(record))
-            )
-        except Exception as exc:
-            # A broken classifier is an operational failure, not evidence of non-speech.
-            raise RuntimeError(f"Speech validation failed for {record['source_dataset_id']}: {exc}") from exc
+    for record, spans in predictions(
+        records, "speech", settings, cache, backend, progress
+    ):
+        ratio, durations = stage5.classify_speech_ratio(spans)
         rejected = (
             ratio <= 0
             if config["speech"]["reject_zero_speech_only"]
@@ -187,25 +167,10 @@ def tag_language(manifest, config, run_dir, backend=None, progress=None):
     settings = stage6.load_config(Path(config["stages"]["language_config"]))
     cache = RecordCache(run_dir, "language", settings)
 
-    def classify(record):
-        nonlocal backend
-        backend = backend or VoxLingua107Backend(
-            source=settings["model_source"], savedir=settings["model_savedir"]
-        )
-        return backend.classify(Path(record["local_path"]), top_k=settings["top_k"])
-
     kept = []
-    for index, record in enumerate(records, start=1):
-        if progress:
-            progress(
-                "language",
-                {
-                    "record": index,
-                    "source_dataset_id": record["source_dataset_id"],
-                    "state": "running",
-                },
-            )
-        scores = cache.call(record, lambda record=record: classify(record))
+    for record, scores in predictions(
+        records, "language", settings, cache, backend, progress
+    ):
         tags, reason = stage6.tag_from_scores(
             scores,
             set(settings["target_languages"]),

@@ -509,6 +509,13 @@ to come from `configs/stage10.yaml`. Language/model thresholds and the LUFS
 target come from the existing stage YAML files. WorldSpeech-specific selection,
 paths, provenance and review settings live in `configs/worldspeech.yaml`.
 
+Speech validation and language tagging use the same spawned process pools as
+YouTube: `workers` in `configs/stage5.yaml` and `configs/stage6.yaml` (default 5).
+Each worker reuses its model and checkpoints successful predictions for resume.
+Clip order and WorldSpeech filtering rules are preserved. Publishing already
+shares YouTube's threaded uploads (`upload_workers` in `configs/stage10.yaml`,
+default 5).
+
 The workflow is **WorldSpeech train intake → format/LUFS → speech validation
 → language tagging → segment dedup → manual review → Stage 10 publishing**.
 It never invokes YouTube intake, video dedup, VAD, duration splitting,
