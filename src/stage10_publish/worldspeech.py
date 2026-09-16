@@ -93,6 +93,7 @@ def _process(
     *,
     worldspeech_config: dict[str, Any],
     run_dir: Path,
+    recover_existing: bool = False,
     drive_store=None,
     sheets_client=None,
 ) -> dict[str, int]:
@@ -164,6 +165,11 @@ def _process(
                     raise ValueError(f"Reviewed audio changed on disk: {name}")
                 if old and old.get("source_dataset_id") != record["source_dataset_id"]:
                     raise ValueError(f"Filename collision with different provenance: {name}")
+                if name in existing and not old and recover_existing:
+                    # A previous attempt can upload clips before timing out,
+                    # leaving no sidecar. Recovery trusts the deterministic
+                    # filename and avoids downloading every existing clip.
+                    continue
                 if name in existing and (not old or old.get("audio_sha256") != digest):
                     with tempfile.TemporaryDirectory() as directory:
                         existing_audio = Path(directory) / "existing.wav"
@@ -224,6 +230,7 @@ def process(
     *,
     worldspeech_config: dict[str, Any],
     run_dir: Path,
+    recover_existing: bool = False,
     drive_store=None,
     sheets_client=None,
 ) -> dict[str, int]:
@@ -240,6 +247,7 @@ def process(
                 config,
                 worldspeech_config=worldspeech_config,
                 run_dir=run_dir,
+                recover_existing=recover_existing,
                 drive_store=drive_store,
                 sheets_client=sheets_client,
             )

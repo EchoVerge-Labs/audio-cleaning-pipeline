@@ -598,7 +598,13 @@ def _run_pipeline(
 
 
 def publish_approved(
-    run_dir: Path, *, approved: bool = False, rejected_ids=None, drive_store=None, sheets_client=None
+    run_dir: Path,
+    *,
+    approved: bool = False,
+    rejected_ids=None,
+    recover_existing: bool = False,
+    drive_store=None,
+    sheets_client=None,
 ):
     if not approved:
         raise ValueError("Spot-check the WAVs, then explicitly approve publishing")
@@ -628,6 +634,7 @@ def publish_approved(
         stage_settings["publish"],
         worldspeech_config=config,
         run_dir=run_dir,
+        recover_existing=recover_existing,
         drive_store=drive_store,
         sheets_client=sheets_client,
     )

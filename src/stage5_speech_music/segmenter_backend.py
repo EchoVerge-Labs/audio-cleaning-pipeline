@@ -53,6 +53,9 @@ class InaSpeechMusicBackend:
         if not hasattr(_np.lib, "pad"):
             _np.lib.pad = _np.pad  # type: ignore[attr-defined]
 
+        from src.compat import neutralize_keras_lazy_loader_recursion
+        neutralize_keras_lazy_loader_recursion()
+
         from inaSpeechSegmenter import Segmenter
         
         # Configure TensorFlow to use GPU memory growth if a GPU is available.

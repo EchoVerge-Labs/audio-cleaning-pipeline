@@ -10,3 +10,5 @@ pretrained_models/
 
 # OAuth client secret + cached user token for stage1's Google Drive access.
 secrets/
+pytest_cache/
+venv/

@@ -38,7 +38,7 @@ gdrive = [
 # TensorFlow, so it's kept separate from the `torch` extra. Imported lazily
 # inside segmenter_backend.py so stage5's own logic (speech_music.py) and
 # its tests stay importable without this extra installed.
-inaseg = ["inaSpeechSegmenter>=0.7"]
+inaseg = ["inaSpeechSegmenter>=0.7", "tf-keras>=2.16"]
 
 # Stage 6's VoxLingua107 language-id classifier (SpeechBrain, ECAPA-TDNN).
 # Needs the `torch` extra too: `poetry install -E langid -E torch`.

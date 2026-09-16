@@ -30,6 +30,11 @@ def main(argv=None):
     parser.add_argument("--date-from")
     parser.add_argument("--date-to")
     parser.add_argument("--approved", action="store_true", help="Confirm completed manual spot-check")
+    parser.add_argument(
+        "--recover-existing",
+        action="store_true",
+        help="Recover clips already in Drive without downloading each one for checksum comparison",
+    )
     parser.add_argument("--reject-id", action="append", default=[])
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -53,7 +58,12 @@ def main(argv=None):
         if args.action == "publish":
             if args.run_dir is None:
                 parser.error("publish requires --run-dir")
-            result = publish_approved(args.run_dir, approved=args.approved, rejected_ids=args.reject_id)
+            result = publish_approved(
+                args.run_dir,
+                approved=args.approved,
+                rejected_ids=args.reject_id,
+                recover_existing=args.recover_existing,
+            )
             print(json.dumps(result, indent=2))
             return 1 if result["dropped"] else 0
         config = load_config(args.config)
