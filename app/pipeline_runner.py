@@ -272,6 +272,7 @@ def build_stage_configs(
             "manifest_path": str(run_dir / "manifests" / "stage5_manifest.jsonl"),
             "output_manifest_path": str(run_dir / "manifests" / "stage6_manifest.jsonl"),
             "dropped_log_path": str(run_dir / "logs" / "stage6_dropped.jsonl"),
+            "review_manifest_path": str(run_dir / "manifests" / "stage6_review.jsonl"),
         }
     )
 

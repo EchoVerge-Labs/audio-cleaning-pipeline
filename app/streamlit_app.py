@@ -71,6 +71,27 @@ def _pending_stage_status() -> dict:
     return {s.key: {"state": "pending", "summary": None, "message": None} for s in STAGES}
 
 
+# The form choices a run was started with, saved next to its outputs.
+# "Resume Run" must rebuild configs from these, not from the form: after a
+# page reload or app restart the form is back at its defaults (every tab,
+# every genre, 1 row per genre), and a stage 0 rerun on a resumed run would
+# otherwise silently intake a different set of rows than the run started
+# with -- rewriting the manifest while the first attempt's downloads stay
+# on disk.
+RUN_PARAMS_FILENAME = "run_params.json"
+
+
+def _save_run_params(run_dir: Path, params: dict) -> None:
+    (run_dir / RUN_PARAMS_FILENAME).write_text(json.dumps(params, indent=2), encoding="utf-8")
+
+
+def _load_run_params(run_dir: Path) -> dict | None:
+    path = run_dir / RUN_PARAMS_FILENAME
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def _count_jsonl(path: Path) -> int:
     if not path.exists():
         return 0
@@ -280,23 +301,48 @@ if resume_clicked and resume_id:
     if not run_dir.exists():
         st.error(f"Run directory {run_dir} not found")
     else:
+        saved = _load_run_params(run_dir)
+        if saved is not None:
+            params = saved
+            message = (
+                "success",
+                f"Resumed run {resume_id} with the settings it was started with "
+                f"(tabs: {params.get('sheet_tabs') or 'all'}, genres: {params.get('allowed_genres') or 'all'}, "
+                f"rows per genre: {params.get('genre_max_rows') or 'no limit'}) -- the form above is ignored. "
+                "Click Refresh to sync progress.",
+            )
+        else:
+            # Runs started before the settings were saved: the form is all
+            # there is, and it may not match what the run actually used.
+            params = {
+                "input_kind": input_kind,
+                "drive_folder_url": drive_folder_url,
+                "sheet_tabs": sheet_tabs,
+                "allowed_genres": allowed_genres,
+                "genre_max_rows": genre_max_rows,
+            }
+            message = (
+                "warning",
+                f"Resumed run {resume_id}, but it has no saved {RUN_PARAMS_FILENAME}, so it's using the form's "
+                "current settings. Don't rerun stage 0 on it unless the form matches what the run was started with.",
+            )
         st.session_state.run_state = {
             "run_id": resume_id,
             "run_dir": run_dir,
-            "input_kind": input_kind,
-            "drive_folder_url": drive_folder_url,
+            "input_kind": params["input_kind"],
+            "drive_folder_url": params["drive_folder_url"],
             "zip_path": run_dir / "upload.zip" if (run_dir / "upload.zip").exists() else None,
             "dry_run": dry_run,
             "configs": build_stage_configs(
                 run_dir,
-                drive_folder_url,
-                input_kind=input_kind,
-                sheet_tabs=sheet_tabs,
-                allowed_genres=allowed_genres,
-                genre_max_rows=genre_max_rows,
+                params["drive_folder_url"],
+                input_kind=params["input_kind"],
+                sheet_tabs=params["sheet_tabs"],
+                allowed_genres=params["allowed_genres"],
+                genre_max_rows=params["genre_max_rows"],
             ),
             "stage_status": _pending_stage_status(),
-            "last_message": ("success", f"Resumed run {resume_id}. Click Refresh to sync progress."),
+            "last_message": message,
         }
         st.rerun()
 
@@ -309,6 +355,17 @@ if run_clicked:
     if uploaded_zip is not None:
         zip_path = run_dir / "upload.zip"
         zip_path.write_bytes(uploaded_zip.getvalue())
+
+    _save_run_params(
+        run_dir,
+        {
+            "input_kind": input_kind,
+            "drive_folder_url": drive_folder_url,
+            "sheet_tabs": sheet_tabs,
+            "allowed_genres": allowed_genres,
+            "genre_max_rows": genre_max_rows,
+        },
+    )
 
     st.session_state.run_state = {
         "run_id": run_id,
@@ -472,4 +529,11 @@ if run_state is not None and not run_state["dry_run"]:
                     f"Preview: {len(records)} clip(s) in the stage {preview_stage.number} "
                     f"({preview_stage.name}) manifest"
                 ):
-                    st.dataframe(records[:50])
+                    preview_records = [
+                        {
+                            **record,
+                            "langid_top": str(record.get("langid_top") or ""),
+                        }
+                        for record in records[:50]
+                    ]
+                    st.dataframe(preview_records)

@@ -15,13 +15,22 @@ code so callers only ever see e.g. "si"/"ta"/"en".
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Protocol, Tuple
+from typing import Dict, Iterable, List, Optional, Protocol, Tuple
 
 
 class LanguageIdBackend(Protocol):
-    def classify(self, path: Path, top_k: int) -> List[Tuple[str, float]]:
+    def classify(
+        self, path: Path, top_k: int, include: Optional[Iterable[str]] = None
+    ) -> List[Tuple[str, float]]:
         """Return up to `top_k` (language_code, probability) pairs, sorted
-        by probability descending."""
+        by probability descending.
+
+        Any language code in `include` that didn't make the top k is
+        appended after them with its own probability -- how stage 6 learns
+        how much weight the sheet's expected language got even when some
+        other language won. Appending keeps the list sorted: a language
+        outside the top k can't outscore anything inside it.
+        """
         ...
 
 
@@ -90,6 +99,7 @@ class VoxLingua107Backend:
         # Manually set the device attribute because SpeechBrain models usually use this internally 
         # (specifically EncoderClassifier uses it to place input tensors).
         self._classifier.device = device
+        self._code_index: Optional[Dict[str, int]] = None
 
     def _load_audio(self, path: Path):
         """Read a local clip into the tensor `classify_batch` expects.
@@ -112,7 +122,16 @@ class VoxLingua107Backend:
         tensor = self._torch.from_numpy(signal).to(self._classifier.device)
         return self._classifier.audio_normalizer(tensor, sample_rate)
 
-    def classify(self, path: Path, top_k: int) -> List[Tuple[str, float]]:
+    def _code_to_index(self) -> Dict[str, int]:
+        """VoxLingua107 language code -> output index, built once."""
+        if getattr(self, "_code_index", None) is None:
+            lab2ind = getattr(self._classifier.hparams.label_encoder, "lab2ind", {}) or {}
+            self._code_index = {_parse_lang_code(str(label)): int(idx) for label, idx in lab2ind.items()}
+        return self._code_index
+
+    def classify(
+        self, path: Path, top_k: int, include: Optional[Iterable[str]] = None
+    ) -> List[Tuple[str, float]]:
         signal = self._load_audio(path)
         out_prob, _score, _index, _text_lab = self._classifier.classify_batch(signal.unsqueeze(0))
         # classify_batch's out_prob is log-softmax output (the VoxLingua107
@@ -128,4 +147,13 @@ class VoxLingua107Backend:
         for prob, idx in zip(top_probs.tolist(), top_indices.tolist()):
             label = label_encoder.decode_ndim(idx)
             results.append((_parse_lang_code(label), float(prob)))
+
+        present = {code for code, _ in results}
+        for code in include or ():
+            if code in present:
+                continue
+            idx = self._code_to_index().get(code)
+            if idx is not None:
+                results.append((code, float(probs[idx].item())))
+                present.add(code)
         return results

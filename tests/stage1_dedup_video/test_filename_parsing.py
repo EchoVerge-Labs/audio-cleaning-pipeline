@@ -62,3 +62,20 @@ class TestNormalizeAndId:
         id_b = compute_source_video_id("Channel", "Title")
         assert id_a == id_b
         assert len(id_a) == 16
+
+
+def test_normalize_keeps_sinhala_and_tamil_letters():
+    from src.stage1_dedup_video.filename_parsing import normalize
+
+    # Used to strip everything outside [a-z0-9], turning these into "".
+    assert normalize("හදිසි නීතිය!") == "හදිසි නීතිය"
+    assert normalize("கல்வி  செய்திகள் 😀") == "கல்வி செய்திகள்"
+    assert normalize("How-To Improve!!") == "howto improve"
+
+
+def test_different_non_latin_titles_get_different_dedup_keys():
+    from src.stage1_dedup_video.filename_parsing import compute_source_video_id
+
+    assert compute_source_video_id("SUDAA STUDIO", "හදිසි නීතිය") != compute_source_video_id(
+        "SUDAA STUDIO", "දයාසිරිගේ රිලා"
+    )

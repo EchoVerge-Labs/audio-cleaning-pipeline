@@ -232,3 +232,32 @@ class TestUpstreamMetadataJoin:
         summary = process(audio_dir, config, dry_run=True)
 
         assert summary["passed"] == 1
+
+    def test_a_file_the_upstream_manifest_doesnt_list_is_dropped(self, audio_dir, tmp_path):
+        # A leftover from an earlier download into the same dir (stage 0
+        # rerun with tighter limits rewrites its manifest, not the dir).
+        # Passed on, it would reach stage 6 with no language and stage 10
+        # with no genre -- after stages 3-9 spent their compute on it.
+        sf.write(str(audio_dir / "leftover.wav"), _sine(1.0), SAMPLE_RATE)
+        upstream = self._upstream(tmp_path, audio_dir, language="Sinhala", genre="drama")
+        config = _config_for(tmp_path, upstream_manifest_path=upstream)
+
+        process(audio_dir, config, dry_run=False)
+
+        (record,) = _read_jsonl(Path(config["manifest_path"]))
+        assert Path(record["local_path"]).name == "valid.wav"
+        dropped = {
+            Path(r["local_path"]).name: r["reason"] for r in _read_jsonl(Path(config["dropped_log_path"]))
+        }
+        assert dropped["leftover.wav"] == "no_upstream_record"
+        # Nothing wrong with the audio itself, so it isn't quarantined.
+        assert (audio_dir / "leftover.wav").exists()
+
+    def test_unmatched_files_pass_when_the_requirement_is_off(self, audio_dir, tmp_path):
+        sf.write(str(audio_dir / "leftover.wav"), _sine(1.0), SAMPLE_RATE)
+        upstream = self._upstream(tmp_path, audio_dir, genre="drama")
+        config = _config_for(tmp_path, upstream_manifest_path=upstream, require_upstream_record=False)
+
+        summary = process(audio_dir, config, dry_run=True)
+
+        assert summary["passed"] == 2

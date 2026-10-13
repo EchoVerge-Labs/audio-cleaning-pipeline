@@ -150,6 +150,7 @@ class WorkItem:
     raw_name: str
     raw_stem: str
     suffix: str
+    dedup_key: str = ""
     genre_folder_id: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -197,8 +198,8 @@ def _parse_name(raw_name: str, title: str, channel: str) -> tuple[str, str, Opti
 
     The sheet's own title/channel columns win when present; otherwise fall
     back to parsing the scraped `{date}_{title}_{channel}` filename, same
-    as stage 1 does. Either way the result feeds `compute_source_video_id`,
-    so a row and its stage-1-downloaded twin land on the same id.
+    as stage 1 does. The result is display metadata plus the optional
+    reupload-dedup key -- never the file identity, which is the Drive id.
     """
     parsed_title = parsed_channel = ""
     upload_date = None
@@ -233,10 +234,15 @@ def build_work_item(row: SheetRow, resolved: Dict[str, str], config: Dict[str, A
     title, channel, upload_date = _parse_name(
         raw_name, cell(row, resolved, "title"), cell(row, resolved, "channel_name")
     )
-    if not (normalize(channel) and normalize(title)):
-        raise RowError("missing_title_or_channel", "no usable title/channel in the row or in name_in_drive")
 
-    source_video_id = compute_source_video_id(channel, title)
+    # The Drive file id is the video's identity: unique per file and
+    # stable across runs. Title/channel are display metadata only -- they
+    # used to be hashed into the id, but many titles are pure Sinhala or
+    # Tamil and different episodes share a title, so unrelated videos
+    # collided onto one download path and overwrote each other.
+    source_video_id = drive_file_id
+    has_title_key = bool(normalize(channel) and normalize(title))
+    dedup_key = compute_source_video_id(channel, title) if has_title_key else drive_file_id
     suffix = Path(raw_name).suffix.lower() if raw_name else ""
 
     return WorkItem(
@@ -253,6 +259,7 @@ def build_work_item(row: SheetRow, resolved: Dict[str, str], config: Dict[str, A
         raw_name=raw_name,
         raw_stem=Path(raw_name).stem if raw_name else source_video_id,
         suffix=suffix,
+        dedup_key=dedup_key,
     )
 
 
@@ -508,8 +515,8 @@ def process(
                         logger.debug("row %d of %r skipped (genre %r hit limit of %d)", row.row_number, row.tab, item.genre, genre_limit)
                         return
 
-                if dedup and item.source_video_id in seen:
-                    log_dropped(row, "duplicate_video", duplicate_of=seen[item.source_video_id])
+                if dedup and item.dedup_key in seen:
+                    log_dropped(row, "duplicate_video", duplicate_of=seen[item.dedup_key])
                     dropped += 1
                     return
                 # Do not mark as seen yet, wait until successful download
@@ -570,9 +577,20 @@ def process(
                     if genre_limit is not None and passed_per_genre.get(genre_key, 0) >= genre_limit:
                         if not dry_run and dest.exists():
                             dest.unlink()
+                        log_dropped(row, "genre_row_limit_reached", genre=item.genre, limit=genre_limit)
+                        dropped += 1
                         return
-                        
-                seen[item.source_video_id] = item.raw_name or item.drive_file_id
+                if dedup and item.dedup_key in seen:
+                    # Another thread kept a reupload of this video while we
+                    # were downloading. dest is our own file (named by Drive
+                    # id), so removing it can't touch the kept copy.
+                    if not dry_run and dest.exists():
+                        dest.unlink()
+                    log_dropped(row, "duplicate_video", duplicate_of=seen[item.dedup_key])
+                    dropped += 1
+                    return
+
+                seen[item.dedup_key] = item.raw_name or item.drive_file_id
                 manifest_f.write(json.dumps(work_item_record(item, dest, config)) + "\n")
                 passed += 1
                 passed_per_genre[genre_key] = passed_per_genre.get(genre_key, 0) + 1

@@ -7,9 +7,27 @@
 # much other-language speech is mixed in. That's normal code-switching and
 # must stay in the corpus, correctly labeled -- never drop for code-mixing.
 #
-# Only clips that are genuinely off-target (pure English, another language
-# entirely, a wrong-language video) or too low-confidence to trust are
-# dropped.
+# When the sheet says what language a clip is in (stage 0's `language`),
+# that is the prior -- VoxLingua107 only has to disagree *strongly* to
+# drop a clip:
+#
+#   expected language on top, >= min_confidence  -> keep, confident
+#   anything ambiguous                            -> keep, matrix_language
+#       from the sheet, langid_status: review, langid_review_reason set,
+#       also listed in review_manifest_path
+#   non-target, non-confusable language on top at >= off_target_min_confidence
+#       AND expected language < expected_language_min_prob -> drop
+#
+# Review reasons: low_confidence, other_target_language (ta detected on a
+# Sinhala video or vice versa), confusable_language, expected_language_
+# secondary, weak_off_target.
+#
+# Why: VoxLingua107 is weak on Sinhala (reaches for Hindi, or English when
+# there are technical terms) and mixes up Tamil and Malayalam. Using its
+# top-1 guess as ground truth dropped 73% of Sinhala education audio.
+#
+# Clips with no sheet language (zip / Drive-folder runs) keep the original
+# rule: top-1 must be a target language at >= min_confidence.
 
 manifest_path: "data/manifests/stage5_manifest.jsonl"
 output_manifest_path: "data/manifests/stage6_manifest.jsonl"
@@ -18,16 +36,46 @@ dropped_log_path: "data/logs/stage6_dropped.jsonl"
 # Matrix languages this corpus targets -- VoxLingua107 language codes.
 target_languages: ["si", "ta"]
 
-# Minimum top-1 probability for the classifier's guess to be trusted at
-# all; below this the clip is dropped as undetermined rather than mistagged.
+# Minimum top-1 probability for the classifier's guess to be trusted.
+# With a sheet language: below this the clip is kept but flagged for
+# review. Without one: below this the clip is dropped as undetermined.
 min_confidence: 0.5
 
 # A secondary language counts as "embedded" (and sets code_mix=true) if its
 # probability is at least this fraction of the matrix language's probability.
 embedded_language_ratio: 0.25
 
-# How many top language predictions the backend returns per clip.
+# How many top language predictions the backend returns per clip. The
+# expected language's probability is always fetched too, even outside
+# the top k.
 top_k: 5
+
+# Sheet language (matched case-insensitively) -> VoxLingua107 code.
+language_codes:
+  sinhala: "si"
+  tamil: "ta"
+
+# The expected language "holds meaningful probability" at or above this.
+# A clip where it does is never dropped, whatever won.
+expected_language_min_prob: 0.05
+
+# How confidently another language has to win before a clip is dropped
+# (on top of the expected language being under expected_language_min_prob).
+off_target_min_confidence: 0.8
+
+# Languages VoxLingua107 mistakes each target for. Winning with one of
+# these is a review flag, never a drop, and they're never reported as
+# embedded languages -- that's misrecognition, not code-switching.
+# English is deliberately NOT listed: confident English with no Sinhala/
+# Tamil probability is a genuinely off-target clip.
+confusable_languages:
+  si: ["hi", "mr", "ne", "bn", "pa", "gu", "ur", "sa", "as"]
+  ta: ["ml", "kn", "te"]
+
+# Kept-but-flagged clips (langid_status: review) are also written here,
+# as the spot-check list for stage 10. They stay in the main manifest --
+# this is a list, not a quarantine. null = don't write one.
+review_manifest_path: "data/manifests/stage6_review.jsonl"
 
 # VoxLingua107 SpeechBrain model source + local cache dir, passed through
 # to EncoderClassifier.from_hparams().

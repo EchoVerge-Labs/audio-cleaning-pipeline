@@ -79,6 +79,9 @@ CLIP_HEADERS = [
 ]
 
 RAW_STEM = "2024-01-02_A-nice-title_Some-Channel"
+# What the default template produces for the clips below: the readable
+# stem plus the first 8 characters of their Drive-id source_video_id.
+FOLDER_NAME = f"{RAW_STEM}_abc12345"
 
 
 @pytest.fixture
@@ -173,7 +176,7 @@ def test_uploads_clips_into_the_language_genre_folder_and_ticks_the_row(tmp_path
     }
 
     (published,) = _records(config["output_manifest_path"])
-    assert drive.path_of(published["drive_folder_id"]) == f"Pre Processed Data/Tamil/news/{RAW_STEM}"
+    assert drive.path_of(published["drive_folder_id"]) == f"Pre Processed Data/Tamil/news/{FOLDER_NAME}"
     assert drive.names_in(published["drive_folder_id"]) == {"abc_000.wav", "abc_001.wav", "clips.jsonl"}
 
     (tab, row_number, updates) = sheets.updates[0]
@@ -197,7 +200,7 @@ def test_uses_the_genre_folder_id_stage0_already_resolved(tmp_path, drive, sheet
     process(manifest, config, drive_store=drive, sheets_client=sheets)
 
     (published,) = _records(config["output_manifest_path"])
-    assert drive.path_of(published["drive_folder_id"]) == f"Pre Processed Data/Tamil/drama/{RAW_STEM}"
+    assert drive.path_of(published["drive_folder_id"]) == f"Pre Processed Data/Tamil/drama/{FOLDER_NAME}"
 
 
 def test_row_is_not_ticked_when_an_upload_fails(tmp_path, drive, sheets):
@@ -341,9 +344,26 @@ def test_clip_folder_name_template():
     (group,) = group_clips([{"local_path": "x.wav", "source_video_id": "abcd", "raw_stem": "2024_T_C"}]).values()
     assert clip_folder_name(group, "{raw_stem}") == "2024_T_C"
     assert clip_folder_name(group, "{source_video_id}") == "abcd"
+    assert clip_folder_name(group, "{raw_stem}_{short_id}") == "2024_T_C_abcd"
     # A template that would produce a path separator is sanitized, not
     # allowed to nest folders it didn't mean to.
     assert "/" not in clip_folder_name(group, "{raw_stem}/{source_video_id}")
+
+
+def test_default_folder_name_keeps_same_titled_videos_apart():
+    """Two episodes sharing a title must not share a folder: stage 10
+    reuses a folder by name, so the second video's clips would land in the
+    first video's folder."""
+    template = DEFAULT_CONFIG["clip_folder_name_template"]
+    groups = group_clips(
+        [
+            {"local_path": "a.wav", "source_video_id": "1aBcDeFgHiJk", "raw_stem": "2025-04-08_Press-Briefing_Ada-Derana"},
+            {"local_path": "b.wav", "source_video_id": "2zYxWvUtSrQp", "raw_stem": "2025-04-08_Press-Briefing_Ada-Derana"},
+        ]
+    )
+    names = {clip_folder_name(group, template) for group in groups.values()}
+    assert len(names) == 2
+    assert all(name.startswith("2025-04-08_Press-Briefing_Ada-Derana_") for name in names)
 
 
 # -- the per-clip half of the writeback --------------------------------
