@@ -10,3 +10,6 @@ pretrained_models/
 
 # OAuth client secret + cached user token for stage1's Google Drive access.
 secrets/
+
+# Poetry local config (in-project venv location is machine-specific)
+poetry.toml
