@@ -180,12 +180,8 @@ def process(
             try:
                 spans = segmenter_backend.segment(src)
             except Exception as exc:
-                import traceback
-                with open("data/logs/debug_traceback.txt", "a") as dbgf:
-                    dbgf.write(f"Failed {src}:\n")
-                    traceback.print_exc(file=dbgf)
                 log_dropped(str(src), "segmentation_failed")
-                logger.warning("speech/music segmentation failed for %s: %s", src, exc)
+                logger.warning("speech/music segmentation failed for %s: %s", src, exc, exc_info=True)
                 continue
 
             speech_ratio, durations = classify_speech_ratio(spans)
