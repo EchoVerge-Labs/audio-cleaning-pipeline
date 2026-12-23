@@ -25,6 +25,7 @@ from __future__ import annotations
 import io
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Protocol
@@ -37,7 +38,6 @@ _FILE_URL_RE = re.compile(r"/file/d/([a-zA-Z0-9_-]{10,})")
 _FOLDER_URL_RE = re.compile(r"/folders/([a-zA-Z0-9_-]{10,})")
 _ID_QUERY_RE = re.compile(r"[?&]id=([a-zA-Z0-9_-]{10,})")
 _BARE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{10,}$")
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 # Windows-illegal characters plus the separators, so a Drive name can be
 # reused as a local filename without escaping the run directory.
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -121,8 +121,16 @@ def normalize_folder_name(name: str) -> str:
 
     `Podcast or Discussion`, `podcast_or_discussion`, and
     `Podcast-Or-Discussion` all normalize to the same key.
+
+    Sinhala/Tamil text is kept: the old ASCII-only filter deleted it, so
+    every per-video folder whose name differed only in Tamil/Sinhala matched
+    the first one created and the clips of different videos piled into one
+    folder. Combining vowel signs are marks (not `str.isalnum()`), so they
+    are kept explicitly. Pure-ASCII names normalize exactly as before.
     """
-    return _NON_ALNUM_RE.sub("_", str(name).strip().lower()).strip("_")
+    text = unicodedata.normalize("NFC", str(name).strip().lower())
+    text = "".join(ch if unicodedata.category(ch)[0] in "LMN" else "_" for ch in text)
+    return re.sub(r"_+", "_", text).strip("_")
 
 
 def safe_filename(name: str, fallback: str = "file") -> str:

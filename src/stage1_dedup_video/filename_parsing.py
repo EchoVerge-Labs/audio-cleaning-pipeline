@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
@@ -67,9 +67,19 @@ def parse_filename(filename: str) -> ParsedName:
 
 
 def normalize(text: str) -> str:
-    """Lowercase, strip punctuation, collapse whitespace -- for dedup-key comparison."""
-    text = text.lower()
-    text = _NON_ALNUM_RE.sub("", text)
+    """Lowercase, strip punctuation, collapse whitespace -- for dedup-key comparison.
+
+    Keeps letters, combining marks and digits of *any* script. The old
+    `[^a-z0-9\\s]` filter deleted every Sinhala/Tamil character, so two
+    different titles that differed only in Sinhala/Tamil text normalized to
+    the same string and hashed to the same `source_video_id` -- distinct
+    videos then overwrote each other's downloaded audio. Combining marks
+    (category M*) are kept explicitly because Sinhala/Tamil vowel signs are
+    marks, which `str.isalnum()` would drop. For pure-ASCII text the result
+    is unchanged, so existing ids stay stable.
+    """
+    text = unicodedata.normalize("NFC", text).lower()
+    text = "".join(ch for ch in text if ch.isspace() or unicodedata.category(ch)[0] in "LMN")
     text = _WHITESPACE_RE.sub(" ", text).strip()
     return text
 
