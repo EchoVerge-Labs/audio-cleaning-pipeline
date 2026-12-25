@@ -43,6 +43,12 @@ _BARE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{10,}$")
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
+# Google returns 403 rateLimitExceeded ("units per minute"), 429 and 5xx under load.
+# googleapiclient retries those with exponential backoff when asked; without it a
+# single quota blip aborts a run (stage 0 listing, or a stage 10 clip upload).
+API_RETRIES = 8
+
+
 def _media_class(name: str):
     """Import a googleapiclient.http upload/download class, lazily.
 
@@ -254,7 +260,7 @@ class GoogleDriveStore:
             payload = (
                 self._service.files()
                 .get(fileId=file_id, fields="id,name,mimeType,size,webViewLink")
-                .execute()
+                .execute(num_retries=API_RETRIES)
             )
         except Exception as exc:
             raise DriveError(f"failed to read Drive file {file_id}: {exc}") from exc
@@ -295,7 +301,7 @@ class GoogleDriveStore:
                         pageToken=page_token,
                         pageSize=1000,
                     )
-                    .execute()
+                    .execute(num_retries=API_RETRIES)
                 )
             except Exception as exc:
                 raise DriveError(f"failed to list Drive folder {folder_id}: {exc}") from exc
@@ -331,7 +337,7 @@ class GoogleDriveStore:
                     body={"name": name, "mimeType": FOLDER_MIME_TYPE, "parents": [parent_id]},
                     fields="id,name,mimeType,webViewLink",
                 )
-                .execute()
+                .execute(num_retries=API_RETRIES)
             )
         except Exception as exc:
             raise DriveError(f"failed to create Drive folder {name!r} under {parent_id}: {exc}") from exc
@@ -353,7 +359,7 @@ class GoogleDriveStore:
                     media_body=media,
                     fields="id,name,mimeType,size,webViewLink",
                 )
-                .execute()
+                .execute(num_retries=API_RETRIES)
             )
         except Exception as exc:
             raise DriveError(f"failed to upload {local_path} to Drive folder {parent_id}: {exc}") from exc
@@ -376,7 +382,7 @@ class GoogleDriveStore:
             payload = (
                 self._service.files()
                 .update(fileId=file_id, media_body=media, fields="id,name,mimeType,size,webViewLink")
-                .execute()
+                .execute(num_retries=API_RETRIES)
             )
         except Exception as exc:
             raise DriveError(f"failed to update Drive file {file_id} from {local_path}: {exc}") from exc

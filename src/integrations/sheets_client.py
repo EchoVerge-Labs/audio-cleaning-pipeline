@@ -29,6 +29,12 @@ logger = logging.getLogger(__name__)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
+# Google returns 403 rateLimitExceeded ("units per minute"), 429 and 5xx under load.
+# googleapiclient retries those with exponential backoff when asked; without it a
+# single quota blip aborts a run (stage 0 listing, or a stage 10 clip upload).
+API_RETRIES = 8
+
+
 class SheetsError(Exception):
     """Raised when reading from or writing to the spreadsheet fails."""
 
@@ -209,7 +215,7 @@ class GoogleSheetsClient:
             meta = (
                 self._service.spreadsheets()
                 .get(spreadsheetId=self.spreadsheet_id, fields="sheets.properties(title,sheetType)")
-                .execute()
+                .execute(num_retries=API_RETRIES)
             )
         except Exception as exc:
             raise SheetsError(f"failed to read spreadsheet {self.spreadsheet_id}: {exc}") from exc
@@ -233,7 +239,7 @@ class GoogleSheetsClient:
                     # hand back the locale-rendered string instead.
                     valueRenderOption="UNFORMATTED_VALUE",
                 )
-                .execute()
+                .execute(num_retries=API_RETRIES)
             )
         except Exception as exc:
             raise SheetsError(f"failed to read tab {tab!r}: {exc}") from exc
@@ -260,7 +266,7 @@ class GoogleSheetsClient:
                 # checkbox cell and a URL becomes a live link -- exactly
                 # what a person typing into the cell would get.
                 body={"valueInputOption": "USER_ENTERED", "data": data},
-            ).execute()
+            ).execute(num_retries=API_RETRIES)
         except Exception as exc:
             raise SheetsError(
                 f"failed to update row {row_number} of tab {table.tab!r} ({', '.join(updates)}): {exc}"
@@ -288,7 +294,7 @@ class GoogleSheetsClient:
                 valueInputOption="USER_ENTERED",
                 insertDataOption="INSERT_ROWS",
                 body={"values": [build_row_values(table, row) for row in rows]},
-            ).execute()
+            ).execute(num_retries=API_RETRIES)
         except Exception as exc:
             raise SheetsError(f"failed to append {len(rows)} row(s) to tab {table.tab!r}: {exc}") from exc
 
