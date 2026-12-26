@@ -25,6 +25,8 @@ import soundfile as sf
 import yaml
 
 from .segmentation import pack_segments
+from src.device import resolve_device
+
 from .vad_backend import SUPPORTED_SAMPLE_RATES, SileroVadBackend, VadBackend
 
 logger = logging.getLogger(__name__)
@@ -50,6 +52,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "vad_threshold": 0.5,
     "min_speech_duration_ms": 250,
     "speech_pad_ms": 30,
+    # Torch device for the model: "auto" (GPU when this box has one, else
+    # CPU), "cpu", or "cuda"/"cuda:N" to pin one explicitly.
+    "device": "auto",
 }
 
 STAGE_NAME = "stage4_vad_segment"
@@ -82,6 +87,7 @@ def _init_worker(config: Dict[str, Any], dry_run: bool) -> None:
         min_speech_duration_ms=config["min_speech_duration_ms"],
         min_silence_duration_ms=int(config["soft_pause_ms"]),
         speech_pad_ms=config["speech_pad_ms"],
+        device=resolve_device(config.get("device")),
     )
 
 def _process_single_record(record: Dict[str, Any]) -> Dict[str, Any]:

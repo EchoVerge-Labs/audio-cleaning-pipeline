@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
+from src.device import is_device_failure, resolve_device
+
 from .diarization_backend import DiarizationBackend, PyannoteDiarizationBackend
 
 logger = logging.getLogger(__name__)
@@ -41,6 +43,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # back to the HF_TOKEN environment variable if that file is missing).
     "model_source": "pyannote/speaker-diarization-3.1",
     "hf_token_path": "secrets/huggingface_secret.json",
+    # Torch device for the model: "auto" (GPU when this box has one, else
+    # CPU), "cpu", or "cuda"/"cuda:N" to pin one explicitly.
+    "device": "auto",
 }
 
 STAGE_NAME = "stage7_speaker_diarization"
@@ -113,7 +118,9 @@ def process(
 
     if diarization_backend is None:
         diarization_backend = PyannoteDiarizationBackend(
-            model_source=config["model_source"], hf_token_path=Path(config["hf_token_path"])
+            model_source=config["model_source"],
+            hf_token_path=Path(config["hf_token_path"]),
+            device=resolve_device(config.get("device")),
         )
 
     records = _read_manifest(manifest_path)
@@ -138,6 +145,8 @@ def process(
             try:
                 spans = diarization_backend.diarize(src)
             except Exception as exc:
+                if is_device_failure(exc):
+                    raise
                 log_dropped(str(src), "diarization_failed")
                 logger.warning("speaker diarization failed for %s: %s", src, exc)
                 continue

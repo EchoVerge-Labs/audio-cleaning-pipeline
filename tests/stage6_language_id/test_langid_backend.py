@@ -60,6 +60,8 @@ def _backend(classifier) -> VoxLingua107Backend:
     backend = object.__new__(VoxLingua107Backend)
     backend._torch = torch
     backend._classifier = classifier
+    backend._empty_cache_every = 0
+    backend._calls = 0
     return backend
 
 

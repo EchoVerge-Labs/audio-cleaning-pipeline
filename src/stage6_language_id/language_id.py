@@ -40,6 +40,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
+from src.device import is_device_failure, resolve_device
+
 from .langid_backend import LanguageIdBackend, VoxLingua107Backend
 
 logger = logging.getLogger(__name__)
@@ -81,6 +83,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # VoxLingua107 SpeechBrain model source + local cache dir.
     "model_source": "speechbrain/lang-id-voxlingua107-ecapa",
     "model_savedir": "pretrained_models/lang-id-voxlingua107-ecapa",
+    # Torch device for the model: "auto" (GPU when this box has one, else
+    # CPU), "cpu", or "cuda"/"cuda:N" to pin one explicitly.
+    "device": "auto",
 }
 
 STAGE_NAME = "stage6_language_id"
@@ -108,7 +113,11 @@ def _init_worker(config: Dict[str, Any], dry_run: bool) -> None:
     _worker_dry_run = dry_run
     
     # Initialize the model on this specific process
-    _worker_langid_backend = VoxLingua107Backend(source=config["model_source"], savedir=config["model_savedir"])
+    _worker_langid_backend = VoxLingua107Backend(
+        source=config["model_source"],
+        savedir=config["model_savedir"],
+        device=resolve_device(config.get("device")),
+    )
 
 def _process_single_record(record: Dict[str, Any]) -> Dict[str, Any]:
     """Process a single record. Returns a dict with results to be handled by the main process."""
@@ -140,6 +149,8 @@ def _process_single_record(record: Dict[str, Any]) -> Dict[str, Any]:
         else:
             scores = _worker_langid_backend.classify(src, top_k=top_k)
     except Exception as exc:
+        if is_device_failure(exc):
+            raise
         result["dropped"].append({"local_path": str(src), "reason": "classification_failed"})
         import traceback
         result["error"] = str(exc)
@@ -402,8 +413,14 @@ def process(
                 initargs=(config, dry_run),
             ) as executor:
                 futures = [executor.submit(_process_single_record, record) for record in records]
-                for future in concurrent.futures.as_completed(futures):
-                    handle_result(future.result())
+                try:
+                    for future in concurrent.futures.as_completed(futures):
+                        handle_result(future.result())
+                except BaseException:
+                    # A dead GPU context fails every later clip too: stop now
+                    # instead of working through the rest of the queue.
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise
 
 
     logger.info(

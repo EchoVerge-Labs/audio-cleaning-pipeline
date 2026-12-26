@@ -31,3 +31,7 @@ max_edge_silence_ms: 500  # cap on leading/trailing silence per clip
 vad_threshold: 0.5
 min_speech_duration_ms: 250
 speech_pad_ms: 30
+
+# Torch device for the model: "auto" (GPU when this box has one, else
+# CPU), "cpu", or "cuda"/"cuda:N" to pin one explicitly.
+device: "auto"
