@@ -1,0 +1,52 @@
+flowchart TB
+    subgraph IN["Input: a run uses one"]
+        direction LR
+        SHEET["<b>Tracking sheet</b><br/>0 · Sheet intake<br/>pending rows, with<br/>language and genre"]
+        FOLDER["<b>Drive folder</b><br/>1 · Video dedup<br/>skips re-uploads"]
+        ZIP["<b>Zip of audio</b><br/>uploaded in the app"]
+        SHEET ~~~ FOLDER ~~~ ZIP
+    end
+
+    subgraph PREP["Prepare the audio"]
+        direction LR
+        S2["<b>2 · Sanity check</b><br/>drops corrupt<br/>or silent files"]
+        S3["<b>3 · Format, loudness</b><br/>16 kHz mono WAV<br/>at −23 LUFS"]
+        S4["<b>4 · Segmentation</b><br/>Silero VAD, cut at<br/>pauses, up to 20 s"]
+        S2 --> S3 --> S4
+    end
+
+    subgraph CLEAN["Filter and tag the clips"]
+        direction LR
+        S5["<b>5 · Speech check</b><br/>drops music<br/>and noise"]
+        S6["<b>6 · Language</b><br/>tags si / ta,<br/>code-mixing"]
+        S7["<b>7 · Speakers</b><br/>tags count<br/>and overlap"]
+        S8["<b>8 · Clip dedup</b><br/>drops repeated<br/>intros, jingles"]
+        S9["<b>9 · Quality</b><br/>tags DNSMOS<br/>score"]
+        S5 --> S6 --> S7 --> S8 --> S9
+    end
+
+    REVIEW["<b>Manual spot-check</b><br/>about 20 clips per source"]
+
+    subgraph OUT["10 · Publish (tracking sheet runs only)"]
+        direction LR
+        DRIVE["<b>Google Drive</b><br/>clips and metadata"]
+        ROWS["<b>Spreadsheet</b><br/>one row per clip,<br/>then tick the video"]
+        DRIVE --> ROWS
+    end
+
+    IN --> PREP --> CLEAN --> REVIEW --> OUT
+
+    classDef io fill:#ddf4ff,stroke:#0969da,color:#0a3069
+    classDef change fill:#eaeef2,stroke:#57606a,color:#24292f
+    classDef drop fill:#fff1e5,stroke:#bc4c00,color:#762c00
+    classDef tag fill:#dafbe1,stroke:#1a7f37,color:#044f1e
+    classDef human fill:#fbefff,stroke:#8250df,color:#512a97
+    class SHEET,FOLDER,ZIP,DRIVE,ROWS io
+    class S3,S4 change
+    class S2,S5,S8 drop
+    class S6,S7,S9 tag
+    class REVIEW human
+    style IN fill:none,stroke:#8b949e
+    style PREP fill:none,stroke:#8b949e
+    style CLEAN fill:none,stroke:#8b949e
+    style OUT fill:none,stroke:#8b949e

@@ -1,0 +1,12 @@
+flowchart LR
+    A["<b>WorldSpeech</b><br/>si_lk or ta_lk"] --> B["<b>Format</b><br/>and loudness"] --> C["<b>Speech</b><br/>check"] --> D["<b>Language</b><br/>tagging"] --> E["<b>Dedup</b><br/>against corpus"] --> F["<b>Manual</b><br/>review"] --> G["<b>Publish</b><br/>Drive, sheet"]
+    classDef io fill:#ddf4ff,stroke:#0969da,color:#0a3069
+    classDef change fill:#eaeef2,stroke:#57606a,color:#24292f
+    classDef drop fill:#fff1e5,stroke:#bc4c00,color:#762c00
+    classDef tag fill:#dafbe1,stroke:#1a7f37,color:#044f1e
+    classDef human fill:#fbefff,stroke:#8250df,color:#512a97
+    class A,G io
+    class B change
+    class C,E drop
+    class D tag
+    class F human
