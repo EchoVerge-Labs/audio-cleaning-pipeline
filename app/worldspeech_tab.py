@@ -292,6 +292,7 @@ def render():
                     "matrix_language",
                     "code_mix",
                     "language_review_reason",
+                    "detected_language",
                     "language_matches_source",
                     "dnsmos_ovr",
                 )

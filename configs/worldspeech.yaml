@@ -43,7 +43,10 @@ speech:
   detect_gender: false
 diarization: false
 language:
-  # Uncertain predictions stay for manual review, without invented tags.
+  # The dataset's stated language is the prior, with the same rule and
+  # thresholds as YouTube clips (configs/stage6.yaml): doubtful clips are kept
+  # and flagged (language_review_reason); only clear evidence of another
+  # language drops one. false = also drop low-confidence/undetected clips.
   keep_uncertain: true
 dedup:
   enabled: true
