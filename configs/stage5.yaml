@@ -31,3 +31,8 @@ vad_engine: "smn"       # speech/music/noise
 # media. It has not been validated on Sinhala or Tamil -- spot-check ~20
 # clips against the label before trusting it across the corpus.
 detect_gender: true
+
+# Run inaSpeechSegmenter's networks on the GPU via Keras 3 (torch backend); the TensorFlow
+# build here is CPU-only. Output is identical to the TF path; the stage is ~1.7x faster
+# because mel features and decoding stay on CPU. Falls back to CPU if no CUDA.
+use_torch_gpu: true

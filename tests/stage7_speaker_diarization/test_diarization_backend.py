@@ -26,6 +26,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import soundfile as sf
+torch = pytest.importorskip("torch")
 
 from src.stage7_speaker_diarization.diarization_backend import (
     PyannoteDiarizationBackend,
@@ -117,6 +118,7 @@ def _backend(pipeline) -> PyannoteDiarizationBackend:
     """Build the backend without running __init__ (which imports pyannote)."""
     backend = object.__new__(PyannoteDiarizationBackend)
     backend._pipeline = pipeline
+    backend._device = torch.device("cpu")  # __init__ is bypassed, so set what it would
     return backend
 
 

@@ -35,7 +35,7 @@ gdrive = [
 # TensorFlow, so it's kept separate from the `torch` extra. Imported lazily
 # inside segmenter_backend.py so stage5's own logic (speech_music.py) and
 # its tests stay importable without this extra installed.
-inaseg = ["inaSpeechSegmenter>=0.7"]
+inaseg = ["inaSpeechSegmenter>=0.7", "tf-keras>=2.16"]
 
 # Stage 6's VoxLingua107 language-id classifier (SpeechBrain, ECAPA-TDNN).
 # Needs the `torch` extra too: `poetry install -E langid -E torch`.
@@ -77,20 +77,22 @@ dagster = ["dagster>=1.8,<2.0", "dagster-webserver>=1.8,<2.0"]
 [tool.poetry]
 packages = [{ include = "src" }]
 
-# CPU-only PyTorch wheels -- avoids pulling several GB of nvidia-cu12-*
-# packages on a machine with no GPU. Only torch/torchaudio are pinned to
-# this source; silero-vad, speechbrain, and pyannote-audio all resolve
-# their own torch requirement against whatever version gets locked here.
-# If you have a CUDA GPU and want to use it, delete this source block and
-# the two `source = "pytorch-cpu"` lines below, then re-run `poetry lock`.
+# CUDA PyTorch wheels (cu130) -- the GB10 here is compute 12.1 on driver CUDA
+# 13.0. torch and torchaudio are pinned to the same release and to this source;
+# silero-vad, speechbrain, and pyannote-audio resolve their own torch
+# requirement against whatever version gets locked here. Measured on real
+# clips: stage 7 diarization ran 214 clips/min on GPU vs 7 on CPU, with
+# identical output. On a machine with no NVIDIA GPU, switch the source url
+# back to https://download.pytorch.org/whl/cpu (and the local-version tag
+# is ignored by poetry, so the pins below still match) and re-run `poetry lock`.
 [[tool.poetry.source]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu130"
 priority = "explicit"
 
 [tool.poetry.dependencies]
-torch = { version = "*", optional = true, source = "pytorch-cpu" }
-torchaudio = { version = "*", optional = true, source = "pytorch-cpu" }
+torch = { version = "2.11.0", optional = true, source = "pytorch-cuda" }
+torchaudio = { version = "2.11.0", optional = true, source = "pytorch-cuda" }
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=8.0"

@@ -53,6 +53,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # inaSpeechSegmenter tuning, passed through to Segmenter().
     "vad_engine": "smn",
     "detect_gender": False,
+    "use_torch_gpu": True,
 }
 
 # Span labels that mean "a person speaking, of this gender". Only produced
@@ -91,7 +92,9 @@ def _init_worker(config: Dict[str, Any], dry_run: bool) -> None:
     
     # Initialize the model on this specific process
     _worker_segmenter_backend = InaSpeechMusicBackend(
-        vad_engine=config["vad_engine"], detect_gender=config["detect_gender"]
+        vad_engine=config["vad_engine"],
+        detect_gender=config["detect_gender"],
+        use_torch_gpu=config["use_torch_gpu"],
     )
 
 def _process_single_record(record: Dict[str, Any]) -> Dict[str, Any]:

@@ -25,6 +25,7 @@ from __future__ import annotations
 import io
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Protocol
@@ -37,10 +38,15 @@ _FILE_URL_RE = re.compile(r"/file/d/([a-zA-Z0-9_-]{10,})")
 _FOLDER_URL_RE = re.compile(r"/folders/([a-zA-Z0-9_-]{10,})")
 _ID_QUERY_RE = re.compile(r"[?&]id=([a-zA-Z0-9_-]{10,})")
 _BARE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{10,}$")
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 # Windows-illegal characters plus the separators, so a Drive name can be
 # reused as a local filename without escaping the run directory.
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+# Google returns 403 rateLimitExceeded ("units per minute"), 429 and 5xx under load.
+# googleapiclient retries those with exponential backoff when asked; without it a
+# single quota blip aborts a run (stage 0 listing, or a stage 10 clip upload).
+API_RETRIES = 8
 
 
 def _media_class(name: str):
@@ -121,8 +127,16 @@ def normalize_folder_name(name: str) -> str:
 
     `Podcast or Discussion`, `podcast_or_discussion`, and
     `Podcast-Or-Discussion` all normalize to the same key.
+
+    Sinhala/Tamil text is kept: the old ASCII-only filter deleted it, so
+    every per-video folder whose name differed only in Tamil/Sinhala matched
+    the first one created and the clips of different videos piled into one
+    folder. Combining vowel signs are marks (not `str.isalnum()`), so they
+    are kept explicitly. Pure-ASCII names normalize exactly as before.
     """
-    return _NON_ALNUM_RE.sub("_", str(name).strip().lower()).strip("_")
+    text = unicodedata.normalize("NFC", str(name).strip().lower())
+    text = "".join(ch if unicodedata.category(ch)[0] in "LMN" else "_" for ch in text)
+    return re.sub(r"_+", "_", text).strip("_")
 
 
 def safe_filename(name: str, fallback: str = "file") -> str:
@@ -246,7 +260,7 @@ class GoogleDriveStore:
             payload = (
                 self._service.files()
                 .get(fileId=file_id, fields="id,name,mimeType,size,webViewLink")
-                .execute()
+                .execute(num_retries=API_RETRIES)
             )
         except Exception as exc:
             raise DriveError(f"failed to read Drive file {file_id}: {exc}") from exc
@@ -287,7 +301,7 @@ class GoogleDriveStore:
                         pageToken=page_token,
                         pageSize=1000,
                     )
-                    .execute()
+                    .execute(num_retries=API_RETRIES)
                 )
             except Exception as exc:
                 raise DriveError(f"failed to list Drive folder {folder_id}: {exc}") from exc
@@ -323,7 +337,7 @@ class GoogleDriveStore:
                     body={"name": name, "mimeType": FOLDER_MIME_TYPE, "parents": [parent_id]},
                     fields="id,name,mimeType,webViewLink",
                 )
-                .execute()
+                .execute(num_retries=API_RETRIES)
             )
         except Exception as exc:
             raise DriveError(f"failed to create Drive folder {name!r} under {parent_id}: {exc}") from exc
@@ -345,7 +359,7 @@ class GoogleDriveStore:
                     media_body=media,
                     fields="id,name,mimeType,size,webViewLink",
                 )
-                .execute()
+                .execute(num_retries=API_RETRIES)
             )
         except Exception as exc:
             raise DriveError(f"failed to upload {local_path} to Drive folder {parent_id}: {exc}") from exc
@@ -368,7 +382,7 @@ class GoogleDriveStore:
             payload = (
                 self._service.files()
                 .update(fileId=file_id, media_body=media, fields="id,name,mimeType,size,webViewLink")
-                .execute()
+                .execute(num_retries=API_RETRIES)
             )
         except Exception as exc:
             raise DriveError(f"failed to update Drive file {file_id} from {local_path}: {exc}") from exc

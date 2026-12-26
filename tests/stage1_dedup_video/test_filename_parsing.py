@@ -64,6 +64,20 @@ class TestNormalizeAndId:
         assert len(id_a) == 16
 
 
+class TestNormalizeUnicode:
+    def test_ascii_behaviour_is_unchanged(self):
+        assert normalize("Grade 13 | 1st term | e-thaksalawa") == "grade 13 1st term ethaksalawa"
+
+    def test_tamil_titles_stay_distinct(self):
+        a = "Grade 13 | 1st term | இலக்கணம் புணரியல் | e-thaksalawa"
+        b = "Grade 13 | 1st term | சங்கச் செய்யுள் அகநானூறு | e-thaksalawa"
+        assert normalize(a) != normalize(b)
+        assert compute_source_video_id("e-thaksalawa", a) != compute_source_video_id("e-thaksalawa", b)
+
+    def test_sinhala_vowel_signs_are_kept(self):
+        assert normalize("සිංහල!") == "සිංහල"
+
+
 def test_normalize_keeps_sinhala_and_tamil_letters():
     from src.stage1_dedup_video.filename_parsing import normalize
 

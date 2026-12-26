@@ -42,23 +42,52 @@ class QualityBackend(Protocol):
 class DNSMOSBackend:
     """Real DNSMOS (via the `speechmos` package)-backed implementation of QualityBackend."""
 
-    def __init__(self):
-        # Force onnxruntime to prioritize GPU providers, as speechmos doesn't 
-        # expose a way to pass the `providers` argument to InferenceSession.
-        import onnxruntime as ort
-        self._original_init = ort.InferenceSession.__init__
-        
-        def _gpu_init(_self, path_or_bytes, sess_options=None, providers=None, provider_options=None, **kwargs):
-            if providers is None:
-                providers = ['CUDAExecutionProvider', 'CoreMLExecutionProvider', 'CPUExecutionProvider']
-            self._original_init(_self, path_or_bytes, sess_options=sess_options, providers=providers, provider_options=provider_options, **kwargs)
-            
-        ort.InferenceSession.__init__ = _gpu_init
+    _GPU_PROVIDERS = ["CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider"]
+    _CPU_PROVIDERS = ["CPUExecutionProvider"]
 
-    def score(self, path: Path, sample_rate: int) -> Dict[str, float]:
+    def __init__(self):
+        # speechmos doesn't expose a way to pass `providers` to
+        # InferenceSession, so patch the constructor to prefer GPU providers.
+        # A provider being *listed* doesn't mean it works: onnxruntime-gpu
+        # lists CUDA even when cuDNN isn't installed, and the session only
+        # fails at the first run(). score() therefore falls back to CPU.
+        import onnxruntime as ort
+
+        self._providers = list(self._GPU_PROVIDERS)
+        self._original_init = ort.InferenceSession.__init__
+        backend = self
+
+        def _patched_init(_self, path_or_bytes, sess_options=None, providers=None, provider_options=None, **kwargs):
+            if providers is None:
+                available = set(ort.get_available_providers())
+                providers = [p for p in backend._providers if p in available] or backend._CPU_PROVIDERS
+            backend._original_init(
+                _self, path_or_bytes, sess_options=sess_options, providers=providers,
+                provider_options=provider_options, **kwargs
+            )
+
+        ort.InferenceSession.__init__ = _patched_init
+
+    def _run(self, path: Path, sample_rate: int):
         from speechmos import dnsmos
 
         # dnsmos.run() only accepts 16kHz audio (raises ValueError
         # otherwise) and returns a plain dict for a single file path input.
-        result = dnsmos.run(str(path), sr=sample_rate)
+        return dnsmos.run(str(path), sr=sample_rate)
+
+    def score(self, path: Path, sample_rate: int) -> Dict[str, float]:
+        try:
+            result = self._run(path, sample_rate)
+        except Exception as exc:
+            if self._providers == self._CPU_PROVIDERS:
+                raise
+            import logging
+            import speechmos.dnsmos as _dnsmos
+
+            logging.getLogger(__name__).warning("DNSMOS GPU scoring failed (%s); falling back to CPU", exc)
+            self._providers = list(self._CPU_PROVIDERS)
+            # speechmos caches its sessions at module level; drop them so
+            # they are rebuilt with the CPU provider.
+            _dnsmos.dnsmos = None
+            result = self._run(path, sample_rate)
         return {name: float(result[key]) for key, name in SCORE_KEYS.items() if key in result}
