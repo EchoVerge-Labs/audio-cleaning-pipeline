@@ -81,3 +81,7 @@ review_manifest_path: "data/manifests/stage6_review.jsonl"
 # to EncoderClassifier.from_hparams().
 model_source: "speechbrain/lang-id-voxlingua107-ecapa"
 model_savedir: "pretrained_models/lang-id-voxlingua107-ecapa"
+
+# Torch device for the model: "auto" (GPU when this box has one, else
+# CPU), "cpu", or "cuda"/"cuda:N" to pin one explicitly.
+device: "auto"

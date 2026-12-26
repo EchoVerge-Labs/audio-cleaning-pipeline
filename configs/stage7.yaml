@@ -30,3 +30,7 @@ model_source: "pyannote/speaker-diarization-3.1"
 # gitignored. Falls back to the HF_TOKEN environment variable if this file
 # doesn't exist.
 hf_token_path: "secrets/huggingface_secret.json"
+
+# Torch device for the model: "auto" (GPU when this box has one, else
+# CPU), "cpu", or "cuda"/"cuda:N" to pin one explicitly.
+device: "auto"
