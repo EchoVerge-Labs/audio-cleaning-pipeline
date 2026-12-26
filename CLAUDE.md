@@ -30,7 +30,12 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
    genuinely off-target (pure English, other languages, wrong-language 
    videos). NEVER drop Sinhala/Tamil audio just because it has 
    English words mixed in — that's normal usage and must stay in the 
-   corpus, correctly labeled.
+   corpus, correctly labeled. When the sheet gives the clip's language, 
+   that is the prior: ambiguous clips are kept with `matrix_language` 
+   from the sheet and `langid_status: review` (also listed in 
+   `stage6_review.jsonl`); only a confident, non-confusable other 
+   language with ~no probability on the expected one is dropped. 
+   VoxLingua107 confuses Sinhala↔Hindi and Tamil↔Malayalam.
 7. **speaker diarization** — pyannote-audio. Flag overlapping speech 
    (`overlap_flag` bool). Do NOT drop — overlap is metadata, not a 
    filter condition. Full diarization only needed if building 
@@ -69,6 +74,10 @@ self-supervised speech pretraining. Output is bulk unlabeled audio only — no t
   them after its glob, stages 3-9 carry them forward, stage 10 reads them. 
   If they're missing at stage 10, that's a drop with a reason — never 
   guess a folder to publish into.
+- `source_video_id` is the raw file's **Drive file id** (stage 0/1), never 
+  a title hash: titles are often pure Sinhala/Tamil and episodes share 
+  titles, so a title hash collides and downloads overwrite each other. 
+  The channel+title hash survives only as stage 1's reupload-dedup key.
 - Sheet columns are addressed **by header name**, never by column letter: 
   the sheet is hand-edited and columns get inserted and renamed. Same for 
   Drive folders, matched leniently on name (`news` finds `News`).

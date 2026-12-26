@@ -49,8 +49,8 @@ class InaSpeechMusicBackend:
         # back in before the import so the library works without downgrading.
         import numpy as _np
 
-        if not hasattr(_np.lib, "pad"):
-            _np.lib.pad = _np.pad  # type: ignore[attr-defined]
+        #if not hasattr(_np.lib, "pad"):
+            #_np.lib.pad = _np.pad  # type: ignore[attr-defined]
 
         from inaSpeechSegmenter import Segmenter
         

@@ -14,6 +14,15 @@ audio_extensions: [".wav", ".mp3", ".m4a", ".opus"]
 # Streamlit/Dagster runners set it automatically for Drive and sheet runs.
 upstream_manifest_path: null
 
+# With upstream_manifest_path set, drop (reason "no_upstream_record") any
+# globbed file the upstream manifest doesn't list, instead of passing it on
+# with no language/genre. Those are leftovers from an earlier download into
+# the same dir (e.g. stage 0 rerun with tighter genre limits): stage 6 would
+# judge them with no sheet prior and stage 10 would drop them anyway, after
+# stages 3-9 spent hours on them. No effect when upstream_manifest_path is
+# null or the file it names doesn't exist.
+require_upstream_record: true
+
 # Files with RMS energy (of the normalized [-1, 1] waveform) below this are
 # treated as dead silence and dropped.
 silence_rms_threshold: 0.001

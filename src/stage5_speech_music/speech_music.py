@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import multiprocessing
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -76,6 +77,80 @@ def _read_manifest(manifest_path: Path) -> List[Dict[str, Any]]:
             if line:
                 records.append(json.loads(line))
     return records
+
+
+# Module-level variables for the worker process to hold its TF backend instance
+_worker_segmenter_backend: Optional[SpeechMusicBackend] = None
+_worker_config: Dict[str, Any] = {}
+_worker_dry_run: bool = False
+
+def _init_worker(config: Dict[str, Any], dry_run: bool) -> None:
+    """Initialize the global segmenter backend for this worker process."""
+    global _worker_segmenter_backend, _worker_config, _worker_dry_run
+    _worker_config = config
+    _worker_dry_run = dry_run
+    
+    # Initialize the model on this specific process
+    _worker_segmenter_backend = InaSpeechMusicBackend(
+        vad_engine=config["vad_engine"],
+        detect_gender=config["detect_gender"],
+        use_torch_gpu=config["use_torch_gpu"],
+    )
+
+def _process_single_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Process a single record. Returns a dict with results to be handled by the main process."""
+    global _worker_segmenter_backend, _worker_config, _worker_dry_run
+    src = Path(record["local_path"])
+    min_speech_ratio = float(_worker_config["min_speech_ratio"])
+    
+    result: Dict[str, Any] = {
+        "record": record,
+        "dropped": [],
+        "passed_records": [],
+        "logs": [],
+    }
+
+    if not src.exists():
+        result["dropped"].append({"local_path": str(src), "reason": "missing_file"})
+        return result
+
+    try:
+        if _worker_segmenter_backend is None:
+            raise RuntimeError("Segmenter backend not initialized in worker")
+        spans = _worker_segmenter_backend.segment(src)
+    except Exception as exc:
+        result["dropped"].append({"local_path": str(src), "reason": "segmentation_failed"})
+        import traceback
+        result["error"] = str(exc)
+        result["traceback"] = traceback.format_exc()
+        return result
+
+    speech_ratio, durations = classify_speech_ratio(spans)
+
+    if speech_ratio < min_speech_ratio:
+        reason = _dominant_non_speech_reason(durations)
+        result["dropped"].append({
+            "local_path": str(src),
+            "reason": reason,
+            "speech_ratio": round(speech_ratio, 4),
+            "durations": {label: round(d, 3) for label, d in durations.items()},
+        })
+        return result
+
+    out_record = dict(record)
+    out_record["speech_ratio"] = round(speech_ratio, 4)
+    out_record.update(label_ratios(durations, {"music": "music_ratio", "noise": "noise_ratio"}))
+    out_record.update(gender_durations(durations))
+    
+    result["passed_records"].append(out_record)
+
+    if _worker_dry_run:
+        result["logs"].append({
+            "level": "INFO", 
+            "msg": f"[dry-run] would keep {src} (speech_ratio={speech_ratio:.2f})"
+        })
+        
+    return result
 
 
 def classify_speech_ratio(spans: List[Tuple[str, float, float]]) -> Tuple[float, Dict[str, float]]:
@@ -154,60 +229,59 @@ def process(
     output_manifest_path.parent.mkdir(parents=True, exist_ok=True)
     dropped_log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if segmenter_backend is None:
-        segmenter_backend = InaSpeechMusicBackend(
-            vad_engine=config["vad_engine"],
-            detect_gender=config["detect_gender"],
-            use_torch_gpu=config["use_torch_gpu"],
-        )
-
     records = _read_manifest(manifest_path)
     passed = 0
     dropped = 0
 
-    def log_dropped(local_path: str, reason: str, **extra: Any) -> None:
-        nonlocal dropped
-        dropped_f.write(json.dumps({"local_path": local_path, "reason": reason, "stage": STAGE_NAME, **extra}) + "\n")
-        dropped += 1
-
     with output_manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
         "w", encoding="utf-8"
     ) as dropped_f:
-        for record in records:
-            src = Path(record["local_path"])
+        def handle_result(result: Dict[str, Any]) -> None:
+            nonlocal passed, dropped
 
-            if not src.exists():
-                log_dropped(str(src), "missing_file")
-                continue
+            for drop_event in result.get("dropped", []):
+                drop_event["stage"] = STAGE_NAME
+                dropped_f.write(json.dumps(drop_event) + "\n")
+                dropped += 1
 
-            try:
-                spans = segmenter_backend.segment(src)
-            except Exception as exc:
-                log_dropped(str(src), "segmentation_failed")
-                logger.warning("speech/music segmentation failed for %s: %s", src, exc, exc_info=True)
-                continue
+            if "error" in result:
+                if "traceback" in result:
+                    with (dropped_log_path.parent / "debug_traceback.txt").open("a", encoding="utf-8") as dbgf:
+                        dbgf.write(f"Failed {result['record']['local_path']}:\n{result['traceback']}\n")
+                logger.warning("speech/music segmentation failed for %s: %s", result["record"]["local_path"], result["error"])
 
-            speech_ratio, durations = classify_speech_ratio(spans)
+            for log in result.get("logs", []):
+                if log["level"] == "INFO":
+                    logger.info(log["msg"])
+                elif log["level"] == "WARNING":
+                    logger.warning(log["msg"])
 
-            if speech_ratio < min_speech_ratio:
-                reason = _dominant_non_speech_reason(durations)
-                log_dropped(
-                    str(src),
-                    reason,
-                    speech_ratio=round(speech_ratio, 4),
-                    durations={label: round(d, 3) for label, d in durations.items()},
-                )
-                continue
+            for out_record in result.get("passed_records", []):
+                manifest_f.write(json.dumps(out_record) + "\n")
+                passed += 1
 
-            out_record = dict(record)
-            out_record["speech_ratio"] = round(speech_ratio, 4)
-            out_record.update(label_ratios(durations, {"music": "music_ratio", "noise": "noise_ratio"}))
-            out_record.update(gender_durations(durations))
-            manifest_f.write(json.dumps(out_record) + "\n")
-            passed += 1
+        if segmenter_backend is not None:
+            global _worker_segmenter_backend, _worker_config, _worker_dry_run
+            _worker_segmenter_backend = segmenter_backend
+            _worker_config = config
+            _worker_dry_run = dry_run
 
-            if dry_run:
-                logger.info("[dry-run] would keep %s (speech_ratio=%.2f)", src, speech_ratio)
+            for record in records:
+                handle_result(_process_single_record(record))
+        else:
+            import concurrent.futures
+
+            workers = config.get("workers", 5)
+            spawn_context = multiprocessing.get_context("spawn")
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=spawn_context,
+                initializer=_init_worker,
+                initargs=(config, dry_run),
+            ) as executor:
+                futures = [executor.submit(_process_single_record, record) for record in records]
+                for future in concurrent.futures.as_completed(futures):
+                    handle_result(future.result())
 
     logger.info("%s: %d passed, %d dropped, %d total", STAGE_NAME, passed, dropped, len(records))
     return {"passed": passed, "dropped": dropped, "total": passed + dropped}

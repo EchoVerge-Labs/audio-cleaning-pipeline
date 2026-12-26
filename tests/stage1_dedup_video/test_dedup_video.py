@@ -144,7 +144,10 @@ class TestProcess:
             "license",
             "drive_file_id",
         }
-        assert entry["source_video_id"]
+        # The Drive file id, not the channel+title hash -- that one can
+        # collide for different videos and is only used to spot reuploads.
+        assert entry["source_video_id"] == "f1"
+        assert Path(entry["local_path"]).name == "f1.mp3"
         assert entry["title"] == "How to improve your business"
         assert entry["upload_date"] == "2021-04-30"
         assert entry["license"] == "cc-by"

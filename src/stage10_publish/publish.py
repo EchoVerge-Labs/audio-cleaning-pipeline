@@ -111,7 +111,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "preprocessed_root_folder_name": "Pre Processed Data",
     "create_missing_language_folders": False,
     "create_missing_genre_folders": False,
-    "clip_folder_name_template": "{raw_stem}",
+    "clip_folder_name_template": "{raw_stem}_{short_id}",
     "upload_metadata_sidecar": True,
     "metadata_filename": "clips.jsonl",
     # Where the sidecar is staged locally before upload -- kept out of the
@@ -222,16 +222,25 @@ def group_clips(records: List[Dict[str, Any]]) -> "OrderedDict[str, ClipGroup]":
     return groups
 
 
+SHORT_ID_LENGTH = 8
+
+
 def clip_folder_name(group: ClipGroup, template: str) -> str:
     """Name of the per-video folder the clips land in.
 
-    Defaults to the scraped filename's stem, which is far easier to match
-    back to a sheet row by eye than the 16-hex `source_video_id`; the id
-    is the fallback and is always available as a template field.
+    Defaults to the scraped filename's stem plus `{short_id}`, the first
+    few characters of the Drive-id `source_video_id`. The stem is what
+    makes a folder matchable back to a sheet row by eye, but it isn't
+    unique -- two episodes of a show can share a title, and a stem-only
+    name would then put both videos' clips in one folder. The suffix is
+    what keeps them apart; the full id is available as
+    `{source_video_id}`.
     """
+    source_video_id = group.source_video_id or group.raw_stem
     rendered = template.format(
         raw_stem=group.raw_stem or group.source_video_id,
-        source_video_id=group.source_video_id or group.raw_stem,
+        source_video_id=source_video_id,
+        short_id=source_video_id[:SHORT_ID_LENGTH],
         language=group.language,
         genre=group.genre,
     )

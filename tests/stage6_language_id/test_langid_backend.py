@@ -111,3 +111,41 @@ class TestParseLangCode:
     )
     def test_strips_the_language_name(self, label, expected):
         assert _parse_lang_code(label) == expected
+
+
+class _FakeLabelEncoder:
+    LABELS = ["en: English", "si: Sinhala", "hi: Hindi", "ta: Tamil"]
+
+    def __init__(self):
+        self.lab2ind = {label: i for i, label in enumerate(self.LABELS)}
+
+    def decode_ndim(self, idx):
+        return self.LABELS[idx]
+
+
+class _ScoringClassifier(FakeClassifier):
+    def __init__(self, probs):
+        super().__init__()
+        self._probs = probs
+        self.hparams = type("H", (), {"label_encoder": _FakeLabelEncoder()})()
+
+    def classify_batch(self, batch):
+        log_probs = torch.log(torch.tensor([self._probs]))
+        return log_probs, None, None, None
+
+
+def test_include_appends_expected_language_outside_top_k(clip):
+    backend = _backend(_ScoringClassifier([0.1, 0.03, 0.8, 0.07]))
+
+    scores = backend.classify(clip, top_k=2, include=["si"])
+
+    assert [code for code, _ in scores] == ["hi", "en", "si"]
+    assert scores[-1][1] == pytest.approx(0.03, abs=1e-6)
+
+
+def test_include_does_not_duplicate_a_top_k_language(clip):
+    backend = _backend(_ScoringClassifier([0.1, 0.03, 0.8, 0.07]))
+
+    scores = backend.classify(clip, top_k=2, include=["hi", "xx"])
+
+    assert [code for code, _ in scores] == ["hi", "en"]

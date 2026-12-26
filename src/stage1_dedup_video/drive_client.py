@@ -70,10 +70,25 @@ class GoogleDriveClient:
     """Real Drive API-backed implementation of DriveClient."""
 
     def __init__(self, credentials_path: Path, token_path: Path, scopes: List[str]):
-        from googleapiclient.discovery import build
+        self._credentials_path = credentials_path
+        self._token_path = token_path
+        self._scopes = scopes
+        
+        import threading
+        self._local = threading.local()
 
-        creds = get_credentials(Path(credentials_path), Path(token_path), scopes)
-        self._service = build("drive", "v3", credentials=creds)
+    @property
+    def _service(self):
+        """Lazy, thread-local Google API service.
+        
+        The underlying httplib2.Http object is strictly not thread-safe and 
+        will cause segmentation faults or SSL corruption if shared across threads.
+        """
+        if not hasattr(self._local, "service"):
+            from googleapiclient.discovery import build
+            creds = get_credentials(Path(self._credentials_path), Path(self._token_path), self._scopes)
+            self._local.service = build("drive", "v3", credentials=creds)
+        return self._local.service
 
     def list_audio_files(self, folder_id: str, extensions: List[str], recursive: bool = True) -> List[DriveFile]:
         exts = {e.lower() for e in extensions}

@@ -180,7 +180,9 @@ def test_one_sheet_row_travels_all_the_way_to_a_published_drive_folder(tmp_path,
     (published,) = _read(stage10_config["output_manifest_path"])
     assert (
         drive.path_of(published["drive_folder_id"])
-        == "Pre Processed Data/Tamil/news/2024-05-06_Budget-debate-highlights_Lanka-News"
+        # Readable stem + the first 8 characters of the Drive id, so two
+        # episodes sharing a title can't share a folder.
+        == "Pre Processed Data/Tamil/news/2024-05-06_Budget-debate-highlights_Lanka-News_fileid00"
     )
 
     # --- and both halves of the sheet now reflect it -----------------

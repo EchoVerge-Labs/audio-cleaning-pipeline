@@ -4,13 +4,16 @@ backend (no torch/silero-vad required) and small synthetic wav files."""
 from __future__ import annotations
 
 import json
+import multiprocessing
 from pathlib import Path
 from typing import List, Tuple
 
+import concurrent.futures
 import numpy as np
 import pytest
 import soundfile as sf
 
+import src.stage4_vad_segment.vad_segment as vad_segment
 from src.stage4_vad_segment.vad_segment import DEFAULT_CONFIG, process
 
 SAMPLE_RATE = 16000
@@ -195,3 +198,36 @@ class TestProcess:
 
         manifest = _read_jsonl(Path(config["output_manifest_path"]))
         assert not Path(manifest[0]["local_path"]).exists()
+
+    def test_real_backend_workers_use_spawn_context(self, tmp_path, monkeypatch):
+        manifest_path = tmp_path / "manifests" / "stage3_manifest.jsonl"
+        _write_manifest(manifest_path, [])
+        config = _config_for(tmp_path)
+        spawn_context = multiprocessing.get_context("spawn")
+        captured = {}
+
+        def fail_if_parent_loads_silero(*args, **kwargs):
+            raise AssertionError("Silero must be initialized in worker processes only")
+
+        class FakeProcessPoolExecutor:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def submit(self, *args, **kwargs):
+                raise AssertionError("empty manifest should not submit work")
+
+        monkeypatch.setattr(vad_segment, "SileroVadBackend", fail_if_parent_loads_silero)
+        monkeypatch.setattr(vad_segment.multiprocessing, "get_context", lambda name: spawn_context)
+        monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", FakeProcessPoolExecutor)
+
+        summary = process(manifest_path, config, dry_run=False, vad_backend=None)
+
+        assert summary == {"passed": 0, "dropped": 0, "total": 0, "total_files": 0}
+        assert captured["mp_context"] is spawn_context
+        assert captured["initializer"] is vad_segment._init_worker
