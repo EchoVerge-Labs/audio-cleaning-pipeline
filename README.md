@@ -512,7 +512,10 @@ paths, provenance and review settings live in `configs/worldspeech.yaml`.
 Speech validation and language tagging use the same spawned process pools as
 YouTube: `workers` in `configs/stage5.yaml` and `configs/stage6.yaml` (default 5).
 Each worker reuses its model and checkpoints successful predictions for resume.
-Clip order and WorldSpeech filtering rules are preserved. Publishing already
+Clip order is preserved. Language tagging trusts the dataset's stated language
+the way YouTube runs trust the sheet: doubtful clips are kept and flagged in
+`language_review_reason`, and only a clear off-target language is dropped.
+Speech filtering is WorldSpeech-specific. Publishing already
 shares YouTube's threaded uploads (`upload_workers` in `configs/stage10.yaml`,
 default 5).
 

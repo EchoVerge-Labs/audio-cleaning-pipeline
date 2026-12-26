@@ -222,33 +222,39 @@ def tag_language(manifest, config, run_dir, backend=None, progress=None):
     if not records:
         return write_manifest(run_dir / "manifests" / "language.jsonl", [])
     settings = stage6.load_config(Path(config["stages"]["language_config"]))
-    cache = RecordCache(run_dir, "language", settings)
+    # Predictions cached before the expected language was always scored may lack
+    # it, so they must not be reused.
+    cache = RecordCache(run_dir, "language", {**settings, "scores_include_expected": True})
 
     kept = []
     for record, scores in predictions(
         records, "language", settings, cache, backend, progress
     ):
-        tags, reason = stage6.tag_from_scores(
+        # The dataset states each clip's language, so it is the prior, exactly as
+        # the sheet's language is for YouTube clips: ambiguous clips are kept and
+        # flagged, only clear evidence of another language drops one.
+        expected = record["expected_matrix_language"]
+        tags, reason = stage6.tag_with_expected(
             scores,
+            expected,
             set(settings["target_languages"]),
             settings["min_confidence"],
             settings["embedded_language_ratio"],
+            settings["expected_language_min_prob"],
+            settings["off_target_min_confidence"],
+            (settings.get("confusable_languages") or {}).get(expected, []),
         )
-        if tags is None:
-            if config["language"]["keep_uncertain"] and reason in ("low_confidence", "no_language_detected"):
-                kept.append({**record, "language_review_reason": reason, "language_scores": scores})
-            else:
-                log_drop(config, run_dir, record, stage6.STAGE_NAME, reason, language_scores=scores)
+        review_reason = tags["langid_review_reason"] if tags else reason
+        uncertain = review_reason in ("low_confidence", "no_language_detected")
+        if reason == "off_target_language" or (uncertain and not config["language"]["keep_uncertain"]):
+            log_drop(config, run_dir, record, stage6.STAGE_NAME, review_reason, language_scores=scores)
             continue
-        # Retain Sinhala/Tamil code mixing; flag disagreement with source provenance for review.
-        kept.append(
-            {
-                **record,
-                **tags,
-                "language_scores": scores,
-                "language_matches_source": tags["matrix_language"] == record["expected_matrix_language"],
-            }
-        )
+        out = {**record, **(tags or {}), "language_scores": scores}
+        if review_reason:
+            out["language_review_reason"] = review_reason
+        if tags:
+            out["language_matches_source"] = tags["detected_language"] == expected
+        kept.append(out)
     return write_manifest(run_dir / "manifests" / "language.jsonl", kept)
 
 

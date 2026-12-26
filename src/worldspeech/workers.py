@@ -23,7 +23,10 @@ def _predict(record, stage, settings, backend):
     path = Path(record["local_path"])
     if stage == "speech":
         return backend.segment(path)
-    return backend.classify(path, top_k=settings["top_k"])
+    # Always score the language the dataset states, even outside the top k.
+    expected = record.get("expected_matrix_language")
+    include = {"include": [expected]} if expected else {}
+    return backend.classify(path, top_k=settings["top_k"], **include)
 
 
 def _process_record(record):

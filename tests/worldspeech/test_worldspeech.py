@@ -72,7 +72,7 @@ class Language:
     def __init__(self, scores=None):
         self.scores = scores or [("si", 0.7), ("en", 0.25)]
 
-    def classify(self, path, top_k):
+    def classify(self, path, top_k, include=None):
         return self.scores
 
 
@@ -243,7 +243,63 @@ def test_uncertain_language_kept_for_review(config):
     result = run(config, langid_backend=Language([("en", 0.3)]))
     (record,) = read_manifest(Path(result["manifest"]))
     assert record["language_review_reason"] == "low_confidence"
-    assert "matrix_language" not in record
+    assert record["matrix_language"] == "si"  # the dataset's language, as for sheet clips
+    assert record["langid_status"] == "review"
+    assert record["language_matches_source"] is False
+
+
+@pytest.mark.parametrize(
+    "language_config,scores,reason",
+    [
+        ("ta_lk", [("kn", 0.69), ("ta", 0.13), ("te", 0.11)], "confusable_language"),
+        ("ta_lk", [("kn", 0.99)], "confusable_language"),
+        ("si_lk", [("ta", 0.9)], "other_target_language"),
+        ("si_lk", [("en", 0.9), ("si", 0.06)], "expected_language_secondary"),
+    ],
+)
+def test_doubtful_language_is_flagged_not_dropped(config, language_config, scores, reason):
+    config["dataset"]["language_config"] = language_config
+    result = run(config, langid_backend=Language(scores))
+    (record,) = read_manifest(Path(result["manifest"]))
+    assert record["matrix_language"] == language_config[:2]
+    assert record["langid_status"] == "review"
+    assert record["language_review_reason"] == reason
+    assert record["detected_language"] == scores[0][0]
+    assert result["dropped_clips"] == 0
+
+
+def test_confident_language_is_not_flagged(config):
+    result = run(config, langid_backend=Language([("si", 0.9), ("en", 0.05)]))
+    (record,) = read_manifest(Path(result["manifest"]))
+    assert record["langid_status"] == "confident"
+    assert record["language_matches_source"] is True
+    assert "language_review_reason" not in record
+
+
+@pytest.mark.parametrize("scores,reason", [([("si", 0.3)], "low_confidence"), ([], "no_language_detected")])
+def test_keep_uncertain_controls_undetermined_clips(config, scores, reason):
+    backend = Language()
+    backend.scores = scores
+    result = run(config, langid_backend=backend)
+    (record,) = read_manifest(Path(result["manifest"]))
+    assert record["language_review_reason"] == reason
+    config["language"]["keep_uncertain"] = False
+    result = run(config, langid_backend=backend)
+    assert read_manifest(Path(result["manifest"])) == []
+    assert read_manifest(Path(config["paths"]["dropped_log_path"]))[-1]["reason"] == reason
+
+
+def test_stated_language_is_always_scored(config):
+    seen = []
+
+    class Recording(Language):
+        def classify(self, path, top_k, include=None):
+            seen.append(include)
+            return self.scores
+
+    config["dataset"]["language_config"] = "ta_lk"
+    run(config, langid_backend=Recording([("ta", 0.9)]))
+    assert seen == [["ta"]]
 
 
 @pytest.mark.parametrize(
@@ -658,7 +714,7 @@ def test_resume_language_skips_completed_speech(config, tmp_path, monkeypatch):
     class InterruptedLanguage:
         calls = 0
 
-        def classify(self, path, top_k):
+        def classify(self, path, top_k, include=None):
             self.calls += 1
             if self.calls == 2:
                 raise RuntimeError("language interrupted")
