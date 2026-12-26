@@ -107,8 +107,8 @@ DEFAULT_CLIP_INHERITED: List[str] = [
 # between inherited and derived, for a column the sheet owns but often
 # hasn't got round to. `source_id` is blank on ~80% of the source rows, so
 # inheriting alone would leave most clip rows with no join key back to the
-# video; the pipeline's own `source_video_id` (a channel+title hash, and
-# the stem of every clip filename) is a working one. A row that *does*
+# video; the pipeline's own `source_video_id` (the raw file's Drive id,
+# and the stem of every clip filename) is a working one. A row that *does*
 # carry a source_id keeps it -- the sheet's value always wins.
 DEFAULT_CLIP_FALLBACK: List[str] = ["source_id"]
 

@@ -20,8 +20,8 @@ is still a human step and belongs before stage 10's publish; this app
 doesn't automate it.
 
 Each implemented stage also gets a "Rerun" button so a later stage (e.g.
-stage4's segmentation config) can be re-tuned and re-run on its own,
-against whatever the previous stage already wrote to disk, without
+stage4's segmentation config) can be re-tuned and continued from that
+point against whatever the previous stage already wrote to disk, without
 re-running Drive downloads or earlier stages every time. "Refresh"
 re-syncs the displayed status of every stage with what's actually on disk
 for the current run (e.g. if a stage was rerun, or run from the CLI
@@ -47,7 +47,6 @@ from app.pipeline_runner import (
     PipelineError,
     build_stage_configs,
     run_pipeline,
-    run_single_stage,
     stage_rerun_ready,
     stages_for,
 )
@@ -70,6 +69,27 @@ def _last_stage_for(input_kind: str):
 
 def _pending_stage_status() -> dict:
     return {s.key: {"state": "pending", "summary": None, "message": None} for s in STAGES}
+
+
+# The form choices a run was started with, saved next to its outputs.
+# "Resume Run" must rebuild configs from these, not from the form: after a
+# page reload or app restart the form is back at its defaults (every tab,
+# every genre, 1 row per genre), and a stage 0 rerun on a resumed run would
+# otherwise silently intake a different set of rows than the run started
+# with -- rewriting the manifest while the first attempt's downloads stay
+# on disk.
+RUN_PARAMS_FILENAME = "run_params.json"
+
+
+def _save_run_params(run_dir: Path, params: dict) -> None:
+    (run_dir / RUN_PARAMS_FILENAME).write_text(json.dumps(params, indent=2), encoding="utf-8")
+
+
+def _load_run_params(run_dir: Path) -> dict | None:
+    path = run_dir / RUN_PARAMS_FILENAME
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _count_jsonl(path: Path) -> int:
@@ -281,23 +301,48 @@ if resume_clicked and resume_id:
     if not run_dir.exists():
         st.error(f"Run directory {run_dir} not found")
     else:
+        saved = _load_run_params(run_dir)
+        if saved is not None:
+            params = saved
+            message = (
+                "success",
+                f"Resumed run {resume_id} with the settings it was started with "
+                f"(tabs: {params.get('sheet_tabs') or 'all'}, genres: {params.get('allowed_genres') or 'all'}, "
+                f"rows per genre: {params.get('genre_max_rows') or 'no limit'}) -- the form above is ignored. "
+                "Click Refresh to sync progress.",
+            )
+        else:
+            # Runs started before the settings were saved: the form is all
+            # there is, and it may not match what the run actually used.
+            params = {
+                "input_kind": input_kind,
+                "drive_folder_url": drive_folder_url,
+                "sheet_tabs": sheet_tabs,
+                "allowed_genres": allowed_genres,
+                "genre_max_rows": genre_max_rows,
+            }
+            message = (
+                "warning",
+                f"Resumed run {resume_id}, but it has no saved {RUN_PARAMS_FILENAME}, so it's using the form's "
+                "current settings. Don't rerun stage 0 on it unless the form matches what the run was started with.",
+            )
         st.session_state.run_state = {
             "run_id": resume_id,
             "run_dir": run_dir,
-            "input_kind": input_kind,
-            "drive_folder_url": drive_folder_url,
+            "input_kind": params["input_kind"],
+            "drive_folder_url": params["drive_folder_url"],
             "zip_path": run_dir / "upload.zip" if (run_dir / "upload.zip").exists() else None,
             "dry_run": dry_run,
             "configs": build_stage_configs(
                 run_dir,
-                drive_folder_url,
-                input_kind=input_kind,
-                sheet_tabs=sheet_tabs,
-                allowed_genres=allowed_genres,
-                genre_max_rows=genre_max_rows,
+                params["drive_folder_url"],
+                input_kind=params["input_kind"],
+                sheet_tabs=params["sheet_tabs"],
+                allowed_genres=params["allowed_genres"],
+                genre_max_rows=params["genre_max_rows"],
             ),
             "stage_status": _pending_stage_status(),
-            "last_message": ("success", f"Resumed run {resume_id}. Click Refresh to sync progress."),
+            "last_message": message,
         }
         st.rerun()
 
@@ -310,6 +355,17 @@ if run_clicked:
     if uploaded_zip is not None:
         zip_path = run_dir / "upload.zip"
         zip_path.write_bytes(uploaded_zip.getvalue())
+
+    _save_run_params(
+        run_dir,
+        {
+            "input_kind": input_kind,
+            "drive_folder_url": drive_folder_url,
+            "sheet_tabs": sheet_tabs,
+            "allowed_genres": allowed_genres,
+            "genre_max_rows": genre_max_rows,
+        },
+    )
 
     st.session_state.run_state = {
         "run_id": run_id,
@@ -414,26 +470,49 @@ elif rerun_clicked_stage is not None:
     run_state["stage_status"][rerun_clicked_stage] = {"state": "running", "summary": None, "message": None}
     placeholders[rerun_clicked_stage].markdown(_stage_line(stage, run_state["stage_status"][rerun_clicked_stage]))
 
+    def mark_running(key: str) -> None:
+        run_state["stage_status"][key] = {"state": "running", "summary": None, "message": None}
+        placeholders[key].markdown(_stage_line(STAGE_BY_KEY[key], run_state["stage_status"][key]))
+
+    def mark_done(key: str, summary: dict) -> None:
+        run_state["stage_status"][key] = {"state": "done", "summary": summary, "message": None}
+        placeholders[key].markdown(_stage_line(STAGE_BY_KEY[key], run_state["stage_status"][key]))
+
+    def mark_skipped(key: str, reason: str) -> None:
+        run_state["stage_status"][key] = {"state": "skipped", "summary": None, "message": reason}
+        placeholders[key].markdown(_stage_line(STAGE_BY_KEY[key], run_state["stage_status"][key]))
+
     try:
-        with st.spinner(f"Rerunning stage {stage.number} — {stage.name}…"):
-            summary = run_single_stage(
-                rerun_clicked_stage,
-                run_state["run_dir"],
-                run_state["configs"],
-                run_state["input_kind"],
-                dry_run=run_state["dry_run"],
+        with st.spinner(f"Continuing from stage {stage.number} — {stage.name}…"):
+            run_pipeline(
+                run_dir=run_state["run_dir"],
+                input_kind=run_state["input_kind"],
+                drive_folder_url=run_state["drive_folder_url"],
                 zip_path=run_state["zip_path"],
+                dry_run=run_state["dry_run"],
+                configs=run_state["configs"],
+                start_stage_key=rerun_clicked_stage,
+                on_stage_start=mark_running,
+                on_stage_done=mark_done,
+                on_stage_skipped=mark_skipped,
             )
     except PipelineError as exc:
-        run_state["stage_status"][rerun_clicked_stage] = {"state": "failed", "summary": None, "message": str(exc)}
-        run_state["last_message"] = ("error", f"Stage {stage.number} ({stage.name}) failed: {exc}")
+        failed_stage = STAGE_BY_KEY[exc.stage_key]
+        run_state["stage_status"][exc.stage_key] = {"state": "failed", "summary": None, "message": str(exc)}
+        run_state["last_message"] = (
+            "error",
+            f"Pipeline stopped at stage {failed_stage.number} ({failed_stage.name}): {exc}",
+        )
     else:
-        run_state["stage_status"][rerun_clicked_stage] = {"state": "done", "summary": summary, "message": None}
-        run_state["last_message"] = ("success", f"Stage {stage.number} ({stage.name}) rerun complete.")
+        last_stage = _last_stage_for(run_state["input_kind"])
+        run_state["last_message"] = (
+            "success",
+            f"Pipeline continued from stage {stage.number} through stage {last_stage.number} ({last_stage.name}).",
+        )
 
     # Same reasoning as the full-pipeline-run branch above: force a fresh
     # pass so every stage's "Rerun" button re-evaluates against the disk
-    # state this rerun just produced (e.g. a stage further down the list
+    # state this continued run just produced (e.g. a stage further down the list
     # becomes rerun-able the moment this one's output lands).
     st.rerun()
 
@@ -450,4 +529,11 @@ if run_state is not None and not run_state["dry_run"]:
                     f"Preview: {len(records)} clip(s) in the stage {preview_stage.number} "
                     f"({preview_stage.name}) manifest"
                 ):
-                    st.dataframe(records[:50])
+                    preview_records = [
+                        {
+                            **record,
+                            "langid_top": str(record.get("langid_top") or ""),
+                        }
+                        for record in records[:50]
+                    ]
+                    st.dataframe(preview_records)

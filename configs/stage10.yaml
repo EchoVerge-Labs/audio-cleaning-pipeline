@@ -57,9 +57,17 @@ create_missing_language_folders: false
 create_missing_genre_folders: false
 
 # Name of the per-video folder the clips land in. Fields available:
-# {raw_stem} (the scraped filename's stem -- far easier to match back to a
-# sheet row by eye), {source_video_id}, {language}, {genre}.
-clip_folder_name_template: "{raw_stem}"
+# {raw_stem} (the scraped filename's stem -- what makes a folder matchable
+# back to a sheet row by eye), {short_id} (the first 8 characters of the
+# Drive id), {source_video_id} (the whole Drive id), {language}, {genre}.
+#
+# The {short_id} suffix is not decoration: raw_stem is not unique. Two
+# episodes of a show can share a title, and {raw_stem} alone would then
+# name one folder for both videos -- stage 10 reuses an existing folder by
+# name, so the second video's clips would be added into the first's. The
+# suffix keeps the old readable naming while making each folder unique to
+# one raw file.
+clip_folder_name_template: "{raw_stem}_{short_id}"
 
 # Ship the group's manifest slice into the same Drive folder as the audio,
 # so a published folder is self-describing: without it the clips lose

@@ -115,7 +115,8 @@ class PyannoteDiarizationBackend:
         import torch
 
         signal, sample_rate = sf.read(str(path), dtype="float32", always_2d=True)
-        waveform = torch.from_numpy(signal.T).to(self._device)
+        device = getattr(self, "_device", torch.device("cpu"))
+        waveform = torch.from_numpy(signal.T).to(device)
         return {"waveform": waveform, "sample_rate": sample_rate}
 
     def diarize(self, path: Path) -> List[Tuple[float, float, str]]:

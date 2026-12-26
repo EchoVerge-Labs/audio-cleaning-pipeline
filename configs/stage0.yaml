@@ -69,7 +69,9 @@ language_aliases:
 # Fallback when a row's language cell is blank: if a tab's name contains
 # one of these keys, rows in it take that language. Matched the same
 # lenient way as everything else, so "youtube-tamil" matches a
-# "YouTube-Tamil" tab.
+# "YouTube-Tamil" tab. A missing `language` column reads as blank on every
+# row, so this is also the primary source once the column is gone -- as it
+# is now on the YouTube-* tabs, where the tab already says the language.
 tab_language_hints:
   "sinhala": "Sinhala"
   "tamil": "Tamil"
@@ -88,6 +90,12 @@ default_license: null
 # row per uploaded file, so same-video rows are rare -- and a skipped row
 # stays unticked and would be reconsidered every run. Segment-level reuse
 # (shared intros/jingles) is stage 8's job either way.
+#
+# This only decides which rows to skip. Every downloaded file is named by
+# its Drive file id (source_video_id), not by channel+title, so two
+# different videos that happen to share a title never overwrite each
+# other. Rows with no usable title/channel fall back to deduping on the
+# Drive id alone.
 dedup_by_source_video_id: false
 
 # Stop after this many rows pass. null = no limit. `--limit 1` on the CLI
@@ -122,7 +130,8 @@ drive_root_folder_id: "1OkOVRG-qiz88zgFFadfLSwjVvs_8NfBM"
 preprocessed_root_folder_name: "Pre Processed Data"
 validate_target_folder: true
 
-# Downloads are named {source_video_id}.{ext} -- identical to stage 1's
+# Downloads are named {source_video_id}.{ext}, where source_video_id is
+# the row's Drive file id (from source_url) -- identical to stage 1's
 # naming, so stage 2 can glob either stage's output without caring which
 # front door the run came through.
 output_dir: "data/raw/stage0"

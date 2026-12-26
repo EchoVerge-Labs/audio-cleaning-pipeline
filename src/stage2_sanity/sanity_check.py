@@ -17,6 +17,16 @@ each globbed file is rejoined to its upstream record by filename stem
 (stage 0 and stage 1 both name downloads `{source_video_id}.{ext}`), and
 those fields ride along in the output record. Left unset -- the zip-upload
 case -- this stage behaves exactly as it always did.
+
+When the join is on, a globbed file with no upstream record is dropped as
+`no_upstream_record` (`require_upstream_record`). Such a file is a
+leftover from an earlier download into the same directory -- e.g. stage 0
+rerun with a narrower row selection, which rewrites its manifest but can't
+know about files it didn't download this time. Passing it on would cost
+stages 3-9 their full compute for clips with no language (so stage 6
+judges them with no sheet prior) and no genre (so stage 10 drops them
+anyway as `missing_sheet_metadata`). The file is left where it is, not
+quarantined: nothing is wrong with the audio.
 """
 
 from __future__ import annotations
@@ -42,6 +52,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "dropped_log_path": "data/logs/stage2_dropped.jsonl",
     "quarantine_dir": "data/quarantine/stage2",
     "upstream_manifest_path": None,
+    "require_upstream_record": True,
 }
 
 STAGE_NAME = "stage2_sanity"
@@ -160,7 +171,8 @@ def load_upstream_metadata(upstream_manifest_path: Optional[Path]) -> dict[str, 
     absolute paths at download time and this stage resolves its own, so
     the two strings can differ (drive letter case, symlinks, a run dir
     moved between machines) for the same file. The stem is
-    `source_video_id`, a hex digest -- unique per video by construction.
+    `source_video_id` -- the Drive file id for stage 0/1 downloads --
+    unique per file by construction.
     """
     if upstream_manifest_path is None:
         return {}
@@ -212,6 +224,9 @@ def process(audio_dir: Path, config: dict[str, Any], dry_run: bool = False) -> d
     extensions = config["audio_extensions"]
     upstream = config.get("upstream_manifest_path")
     upstream_metadata = load_upstream_metadata(Path(upstream) if upstream else None)
+    # Only when the manifest is actually there: a missing one is already a
+    # warning above, and requiring a match against it would drop everything.
+    require_upstream = bool(config.get("require_upstream_record", True)) and bool(upstream) and Path(upstream).exists()
 
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     dropped_log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -227,6 +242,14 @@ def process(audio_dir: Path, config: dict[str, Any], dry_run: bool = False) -> d
     ) as dropped_f:
         for path in files:
             local_path = str(path.resolve())
+            if require_upstream and path.stem not in upstream_metadata:
+                dropped_f.write(
+                    json.dumps({"local_path": local_path, "reason": "no_upstream_record", "stage": STAGE_NAME}) + "\n"
+                )
+                dropped += 1
+                logger.warning("%s has no record in %s, dropping (leftover from an earlier download?)", path, upstream)
+                continue
+
             try:
                 metrics = analyze_audio(path)
                 reason = classify(metrics, silence_rms_threshold)

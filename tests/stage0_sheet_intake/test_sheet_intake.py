@@ -174,6 +174,22 @@ def test_blank_language_falls_back_to_the_tab_name(tmp_path, drive):
     assert record["language"] == "Sinhala"
 
 
+def test_a_tab_with_no_language_column_takes_the_tab_name(tmp_path, drive):
+    # The live YouTube-* tabs dropped the column: one tab per language
+    # already says it. Every row must still get a language, not a drop.
+    url = f"https://drive.google.com/file/d/{drive.raw.id}/view"
+    headers = [h for h in HEADERS if h != "language"]
+    row = [value for header, value in zip(HEADERS, _row(url)) if header != "language"]
+    sheets = FakeSheetsClient({"YouTube-Tamil": [headers, row]})
+    config = _config(tmp_path, tab_language_hints={"sinhala": "Sinhala", "tamil": "Tamil"})
+
+    summary = process(config, sheets_client=sheets, drive_store=drive)
+
+    assert summary == {"passed": 1, "dropped": 0, "total": 1}
+    (record,) = _records(config["manifest_path"])
+    assert record["language"] == "Tamil"
+
+
 def test_unresolvable_language_is_dropped_not_guessed(tmp_path, drive):
     url = f"https://drive.google.com/file/d/{drive.raw.id}/view"
     sheets = FakeSheetsClient({"Sheet1": [HEADERS, _row(url, language="")]})
@@ -289,8 +305,7 @@ def test_a_named_tab_missing_required_columns_is_an_error(tmp_path, drive):
 
 def test_folder_name_falls_back_to_the_drive_filename_when_the_row_has_none(tmp_path, drive):
     url = f"https://drive.google.com/file/d/{drive.raw.id}/view"
-    # No name_in_drive cell, but title/channel are filled in so the row
-    # still has a usable source_video_id.
+    # No name_in_drive cell, so raw_stem has to come from Drive's own name.
     row = ["", url, "Tamil", "A nice title", "Some Channel", "news", "", "", ""]
     sheets = FakeSheetsClient({"YouTube-Tamil": [HEADERS, row]})
     config = _config(tmp_path)
@@ -300,7 +315,7 @@ def test_folder_name_falls_back_to_the_drive_filename_when_the_row_has_none(tmp_
     assert summary["passed"] == 1
     (record,) = _records(config["manifest_path"])
     # raw_stem names the published folder, so it must be the readable
-    # Drive filename, not the hex source_video_id.
+    # Drive filename, not the opaque source_video_id (a Drive file id).
     assert record["raw_stem"] == "2024-01-02_A-nice-title_Some-Channel"
     assert record["raw_stem"] != record["source_video_id"]
 
@@ -325,3 +340,66 @@ def test_count_pending_rows_counts_unticked_rows_without_downloading():
 
     # Blank and "Pending" both mean pending; only "Yes" is done.
     assert count_pending_rows(config, sheets_client=sheets) == 2
+
+
+def test_source_video_id_is_the_drive_file_id(tmp_path, drive):
+    url = f"https://drive.google.com/file/d/{drive.raw.id}/view"
+    sheets = FakeSheetsClient({"YouTube-Tamil": [HEADERS, _row(url)]})
+    config = _config(tmp_path)
+
+    process(config, sheets_client=sheets, drive_store=drive)
+
+    (record,) = _records(config["manifest_path"])
+    assert record["source_video_id"] == drive.raw.id
+    assert Path(record["local_path"]).name == f"{drive.raw.id}.mp3"
+
+
+def test_same_channel_non_latin_titles_do_not_collide(tmp_path, drive):
+    """Regression: titles used to be ASCII-folded into the id, so every
+    all-Sinhala title from one channel hashed to the same file and the
+    downloads overwrote each other."""
+    first = drive.add_file("2026-05-07_හදස-නතය_SUDAA-STUDIO.mp3", drive.root_id, b"video-one")
+    second = drive.add_file("2026-05-07_දයසරග-රල_SUDAA-STUDIO.mp3", drive.root_id, b"video-two")
+    rows = [
+        ["", f"https://drive.google.com/file/d/{first.id}/view", "Sinhala", "හදිසි නීතිය", "SUDAA STUDIO", "news", first.name, "", ""],
+        ["", f"https://drive.google.com/file/d/{second.id}/view", "Sinhala", "දයාසිරිගේ රිලා", "SUDAA STUDIO", "news", second.name, "", ""],
+    ]
+    sheets = FakeSheetsClient({"YouTube-Sinhala": [HEADERS, *rows]})
+    config = _config(tmp_path)
+
+    summary = process(config, sheets_client=sheets, drive_store=drive)
+
+    assert summary == {"passed": 2, "dropped": 0, "total": 2}
+    records = {r["drive_file_id"]: r for r in _records(config["manifest_path"])}
+    assert records[first.id]["source_video_id"] != records[second.id]["source_video_id"]
+    assert Path(records[first.id]["local_path"]).read_bytes() == b"video-one"
+    assert Path(records[second.id]["local_path"]).read_bytes() == b"video-two"
+
+
+def test_row_with_only_non_latin_title_and_channel_is_kept(tmp_path, drive):
+    """Regression: a row whose title and channel were both Sinhala/Tamil
+    used to be dropped as missing_title_or_channel on every run."""
+    raw = drive.add_file("செய்திகள்.mp3", drive.root_id, b"tamil-audio")
+    row = ["", f"https://drive.google.com/file/d/{raw.id}/view", "Tamil", "கல்வி செய்திகள்", "சக்தி டிவி", "news", raw.name, "", ""]
+    sheets = FakeSheetsClient({"YouTube-Tamil": [HEADERS, row]})
+    config = _config(tmp_path)
+
+    summary = process(config, sheets_client=sheets, drive_store=drive)
+
+    assert summary == {"passed": 1, "dropped": 0, "total": 1}
+    (record,) = _records(config["manifest_path"])
+    assert record["source_video_id"] == raw.id
+    assert record["title"] == "கல்வி செய்திகள்"
+
+
+def test_dedup_by_source_video_id_still_collapses_same_title_reuploads(tmp_path, drive):
+    first = drive.add_file("2024-01-02_A-nice-title_Some-Channel.mp3", drive.root_id, b"a")
+    second = drive.add_file("2024-03-04_A-nice-title_Some-Channel.mp3", drive.root_id, b"b")
+    rows = [_row(f"https://drive.google.com/file/d/{f.id}/view", name=f.name) for f in (first, second)]
+    sheets = FakeSheetsClient({"YouTube-Tamil": [HEADERS, *rows]})
+    config = _config(tmp_path, dedup_by_source_video_id=True, workers=1)
+
+    summary = process(config, sheets_client=sheets, drive_store=drive)
+
+    assert summary["passed"] == 1
+    assert [d["reason"] for d in _records(config["dropped_log_path"])] == ["duplicate_video"]

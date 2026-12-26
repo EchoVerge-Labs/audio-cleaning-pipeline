@@ -53,7 +53,9 @@ def process(config: Dict[str, Any], dry_run: bool = False, drive_client: Optiona
     (re)written). Deduplicated survivors are downloaded into `output_dir`
     unless `dry_run` is True, in which case the download is skipped but
     still logged. If a survivor's download fails, it's logged and the next
-    file sharing its source_video_id (if any) is tried in its place.
+    file sharing its channel+title key (if any) is tried in its place.
+    Survivors are named `{drive_file_id}{ext}`: the Drive id is the
+    `source_video_id`, the channel+title hash only decides reuploads.
     """
     manifest_path = Path(config["manifest_path"])
     dropped_log_path = Path(config["dropped_log_path"])
@@ -79,56 +81,86 @@ def process(config: Dict[str, Any], dry_run: bool = False, drive_client: Optiona
 
     passed = 0
     dropped = 0
-    seen: Dict[str, str] = {}  # source_video_id -> name of the kept file
 
     with manifest_path.open("w", encoding="utf-8") as manifest_f, dropped_log_path.open(
         "w", encoding="utf-8"
     ) as dropped_f:
+        import concurrent.futures
+        import threading
+        lock = threading.Lock()
+
+        def _log_dropped(file_id: str, file_name: str, reason: str, **extra: Any) -> None:
+            # We assume the caller holds `lock`
+            dropped_f.write(
+                json.dumps(
+                    {"drive_file_id": file_id, "file_name": file_name, "reason": reason, "stage": STAGE_NAME, **extra}
+                )
+                + "\n"
+            )
+
+        # Group reuploads by channel+title key *before* downloading, in
+        # listing order. Deciding survivors up front (rather than racing
+        # threads through a shared `seen` dict) means a duplicate is never
+        # downloaded at all, and the kept copy is always the first listed
+        # one that downloads successfully.
+        groups: Dict[str, List[Any]] = {}
         for drive_file in files:
             try:
                 parsed = parse_filename(drive_file.name)
             except FilenameParseError as exc:
-                _log_dropped(dropped_f, drive_file.id, drive_file.name, "unparseable_filename")
+                _log_dropped(drive_file.id, drive_file.name, "unparseable_filename")
                 dropped += 1
                 logger.warning("unparseable filename %s: %s", drive_file.name, exc)
                 continue
+            dedup_key = compute_source_video_id(parsed.channel, parsed.title)
+            groups.setdefault(dedup_key, []).append((drive_file, parsed))
 
-            source_video_id = compute_source_video_id(parsed.channel, parsed.title)
+        def process_group(candidates: List[Any]) -> None:
+            nonlocal passed, dropped
 
-            if source_video_id in seen:
-                _log_dropped(
-                    dropped_f, drive_file.id, drive_file.name, "duplicate_video", duplicate_of=seen[source_video_id]
-                )
-                dropped += 1
-                continue
+            for i, (drive_file, parsed) in enumerate(candidates):
+                # File identity is the Drive file id, which -- unlike the
+                # channel+title key -- can't collide for two different videos.
+                source_video_id = drive_file.id
+                suffix = Path(drive_file.name).suffix.lower()
+                dest = output_dir / f"{source_video_id}{suffix}"
 
-            suffix = Path(drive_file.name).suffix.lower()
-            dest = output_dir / f"{source_video_id}{suffix}"
+                if dry_run:
+                    logger.info("[dry-run] would download %s -> %s", drive_file.name, dest)
+                else:
+                    try:
+                        drive_client.download_file(drive_file.id, dest)
+                    except DriveError as exc:
+                        with lock:
+                            _log_dropped(drive_file.id, drive_file.name, "download_failed")
+                            dropped += 1
+                            logger.warning("download failed for %s: %s", drive_file.name, exc)
+                        continue  # fall back to the next copy of the same video
+                    dest = dest.resolve()
 
-            if dry_run:
-                logger.info("[dry-run] would download %s -> %s", drive_file.name, dest)
-            else:
-                try:
-                    drive_client.download_file(drive_file.id, dest)
-                except DriveError as exc:
-                    _log_dropped(dropped_f, drive_file.id, drive_file.name, "download_failed")
-                    dropped += 1
-                    logger.warning("download failed for %s: %s", drive_file.name, exc)
-                    continue
-                dest = dest.resolve()
+                record = {
+                    "local_path": str(dest),
+                    "source_video_id": source_video_id,
+                    "channel": parsed.channel,
+                    "title": parsed.title,
+                    "upload_date": parsed.upload_date,
+                    "license": default_license,
+                    "drive_file_id": drive_file.id,
+                }
+                with lock:
+                    manifest_f.write(json.dumps(record) + "\n")
+                    passed += 1
+                    for dup_file, _ in candidates[i + 1 :]:
+                        _log_dropped(dup_file.id, dup_file.name, "duplicate_video", duplicate_of=drive_file.name)
+                        dropped += 1
+                return
 
-            seen[source_video_id] = drive_file.name
-            record = {
-                "local_path": str(dest),
-                "source_video_id": source_video_id,
-                "channel": parsed.channel,
-                "title": parsed.title,
-                "upload_date": parsed.upload_date,
-                "license": default_license,
-                "drive_file_id": drive_file.id,
-            }
-            manifest_f.write(json.dumps(record) + "\n")
-            passed += 1
+        workers = config.get("workers", 5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(process_group, candidates) for candidates in groups.values()]
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
 
     logger.info("%s: %d passed, %d dropped, %d total", STAGE_NAME, passed, dropped, len(files))
     return {"passed": passed, "dropped": dropped, "total": len(files)}

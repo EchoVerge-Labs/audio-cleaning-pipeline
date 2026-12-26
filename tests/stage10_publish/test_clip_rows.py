@@ -104,6 +104,30 @@ def test_build_clip_row_skips_columns_the_clip_tab_does_not_have(tmp_path):
     assert row == {"name_in_drive": "vid_000.wav", "duration_minutes": 1.0}
 
 
+def test_build_clip_row_accepts_the_reduced_sheet_schema(tmp_path):
+    source = build_table(
+        "YouTube-Sinhala",
+        [["source_url", "preprocess_check", "title"], ["https://source", "", "A title"]],
+    )
+    clips = build_table("Pre-Processed-Sinhala", [["name_in_drive", "source_url", "duration_minutes"]])
+    parent_row = source.rows[0]
+
+    row = build_clip_row(
+        record={"local_path": str(tmp_path / "vid_000.wav"), "duration_s": 60.0},
+        parent_row=parent_row,
+        clip_resolved=resolve_columns(clips, DEFAULT_CLIP_COLUMNS, ()),
+        parent_resolved=resolve_columns(source, DEFAULT_CLIP_COLUMNS, ()),
+        drive_item=DriveItem(id="clip-id", name="vid_000.wav", web_view_link="https://drive/clip"),
+        config={},
+    )
+
+    assert row == {
+        "name_in_drive": "vid_000.wav",
+        "source_url": "https://drive/clip",
+        "duration_minutes": 1.0,
+    }
+
+
 def test_existing_row_keys_ignores_the_blank_placeholder_row():
     table = build_table("Pre-Processed-Tamil", [["name_in_drive"], [""], ["a_000.wav"]])
     # Treating the placeholder's empty key as "already written" would
