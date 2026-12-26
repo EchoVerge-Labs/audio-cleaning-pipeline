@@ -1,0 +1,65 @@
+dataset:
+  repo_id: disco-eth/WorldSpeech
+  split: train
+  revision: main
+  language_config: si_lk
+  languages:
+    si_lk: {language: Sinhala, matrix_language: si}
+    ta_lk: {language: Tamil, matrix_language: ta}
+  # Provenance from https://huggingface.co/datasets/disco-eth/WorldSpeech
+  license: cc-by-nc-4.0
+  source_license: Parliamentary Proceedings
+  source_license_url: https://www.parliament.lk/
+selection:
+  target_hours: 100
+  max_records: null
+  random_seed: 42
+  shuffle_buffer_size: 128
+  session_dates: []
+  date_from: null
+  date_to: null
+paths:
+  working_dir: data/worldspeech/runs
+  cache_dir: data/worldspeech/cache
+  dropped_log_path: data/logs/dropped.jsonl
+  genre_config: configs/genres.yaml
+reuse_cache: true
+audio:
+  sample_rate: 16000
+  channels: 1
+  pcm_bits: 16
+stages:
+  format_config: configs/stage3.yaml
+  speech_config: configs/stage5.yaml
+  language_config: configs/stage6.yaml
+  diarization_config: configs/stage7.yaml
+  dedup_config: configs/stage8.yaml
+  publish_config: configs/stage10.yaml
+speech_validation: true
+language_tagging: true
+# Parliamentary noise is allowed: only zero detected speech is rejected.
+speech:
+  reject_zero_speech_only: true
+  detect_gender: false
+diarization: false
+language:
+  # Uncertain predictions stay for manual review, without invented tags.
+  keep_uncertain: true
+dedup:
+  enabled: true
+  scope: corpus               # selected | corpus
+  reference_manifests: []     # optional local final clip manifests
+  sync_drive: true            # index existing processed audio in selected language
+  index_path: data/worldspeech/corpus_fingerprints.sqlite3
+  audio_extensions: [.wav, .flac, .mp3, .opus, .ogg, .m4a]
+  comparison_batch_size: 128
+publishing:
+  genre: political_speech
+  folder_name: worldspeech
+  channel_name: Parliament of Sri Lanka / WorldSpeech
+  speaking_style: null
+  language_formality: null
+  accent_or_region: null
+  consent: null
+review:
+  sample_size: 20
