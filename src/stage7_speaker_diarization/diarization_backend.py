@@ -19,8 +19,12 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
+from time import perf_counter
 from typing import List, Optional, Protocol, Tuple
+
+from src.device import resolve_device
 
 
 class DiarizationBackend(Protocol):
@@ -50,7 +54,7 @@ class PyannoteDiarizationBackend:
         self,
         model_source: str = "pyannote/speaker-diarization-3.1",
         hf_token_path: Path = Path("secrets/huggingface_secret.json"),
-        device: str = "cpu",
+        device: str = "auto",
     ):
         # pyannote's import walks sys.modules (via inspect.getmodule),
         # which crashes on the lazy proxies SpeechBrain leaves behind if
@@ -80,8 +84,22 @@ class PyannoteDiarizationBackend:
         # Moves every model in the pipeline (segmentation + embedding).
         import torch
 
-        self._device = torch.device(device)
-        self._pipeline.to(self._device)
+        device = torch.device(resolve_device(device))
+        self._pipeline.to(device)
+        self._device = device
+        self.runtime_details = {
+            "device": str(device),
+            "pipeline_device": str(self._pipeline.device),
+            "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+            "python": sys.executable,
+            "torch_version": str(torch.__version__),
+            "torch_cuda": torch.version.cuda,
+            "model_source": model_source,
+            "segmentation_device": str(getattr(getattr(self._pipeline, "_segmentation", None), "device", "unknown")),
+            "embedding_device": str(getattr(getattr(self._pipeline, "_embedding", None), "device", "unknown")),
+            "segmentation_batch_size": getattr(self._pipeline, "segmentation_batch_size", None),
+            "embedding_batch_size": getattr(self._pipeline, "embedding_batch_size", None),
+        }
 
     def _load_audio(self, path: Path) -> dict:
         """Read a clip into the in-memory form pyannote accepts.
@@ -112,12 +130,24 @@ class PyannoteDiarizationBackend:
         return {"waveform": waveform, "sample_rate": sample_rate}
 
     def diarize(self, path: Path) -> List[Tuple[float, float, str]]:
-        output = self._pipeline(self._load_audio(path))
+        self.last_timing = {}
+        started = perf_counter()
+        audio = self._load_audio(path)
+        loaded = perf_counter()
+        self.last_timing.update(
+            audio_load_s=loaded - started,
+            audio_duration_s=audio["waveform"].shape[-1] / audio["sample_rate"],
+        )
+        output = self._pipeline(audio)
         # pyannote-audio 4.x wraps the Annotation in a DiarizeOutput
         # dataclass (`.speaker_diarization`); 3.x returns the Annotation
         # directly. Support both so this backend works across versions.
         annotation = getattr(output, "speaker_diarization", output)
-        return [
+        spans = [
             (float(segment.start), float(segment.end), str(speaker))
             for segment, _track, speaker in annotation.itertracks(yield_label=True)
         ]
+        # pyannote returns CPU annotations; this measures wall time through
+        # materialized results, including its CPU work, not GPU kernel time.
+        self.last_timing["inference_s"] = perf_counter() - loaded
+        return spans

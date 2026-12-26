@@ -14,6 +14,9 @@ dependencies = [
 # it must be on PATH but is not a pip dependency.
 
 [project.optional-dependencies]
+# Streamed WorldSpeech train intake. Audio decoding remains in ffmpeg.
+worldspeech = ["datasets>=3.0,<5", "filelock>=3.0"]
+
 # Fallback decoder for formats libsndfile can't open (e.g. m4a/AAC), plus
 # stage4's Silero VAD model and stage7's pyannote -- both depend on torch,
 # so this is effectively required in the full pipeline environment.

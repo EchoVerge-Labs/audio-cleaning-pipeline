@@ -17,6 +17,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Protocol, Tuple
 
+from src.device import resolve_device
+
 
 class LanguageIdBackend(Protocol):
     def classify(
@@ -60,7 +62,7 @@ class VoxLingua107Backend:
         self,
         source: str = "speechbrain/lang-id-voxlingua107-ecapa",
         savedir: str = "pretrained_models/lang-id-voxlingua107-ecapa",
-        device: str = "cpu",
+        device: str = "auto",
         empty_cache_every: int = 50,
     ):
         import torch
@@ -78,6 +80,7 @@ class VoxLingua107Backend:
         evict_unloadable_module_proxies()
 
         self._torch = torch
+        device = resolve_device(device)
         # Variable-length inputs fragment the CUDA caching allocator; handing
         # the cached blocks back every N clips keeps VRAM bounded. Cheap
         # (one device sync) next to the model call itself.

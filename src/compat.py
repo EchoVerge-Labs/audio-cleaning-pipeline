@@ -125,6 +125,30 @@ def neutralize_speechbrain_lazy_dunders() -> bool:
     return patched_any
 
 
+def neutralize_keras_lazy_loader_recursion() -> bool:
+    """Fix TensorFlow's KerasLazyLoader from causing infinite recursion after a failed import.
+    
+    In TF 2.16+, if TF_USE_LEGACY_KERAS=1 is set but tf_keras is missing, 
+    KerasLazyLoader._initialize() raises an ImportError but leaves 
+    _tfll_initialized=True. Any subsequent access to the module (e.g. on 
+    a Streamlit rerun) triggers an infinite recursion in __getattr__ because 
+    _tfll_keras_version was never set.
+    """
+    import sys
+    patched = False
+    for name in list(sys.modules.keys()):
+        if name == "keras" or name.startswith("keras."):
+            module = sys.modules.get(name)
+            if module is not None and type(module).__name__ == "KerasLazyLoader":
+                # If initialized is True but version is missing, it's corrupted.
+                if getattr(module, "_tfll_initialized", False) and not hasattr(module, "_tfll_keras_version"):
+                    module._tfll_initialized = False
+                    patched = True
+    if patched:
+        logger.debug("reset corrupted KerasLazyLoader state to prevent recursion")
+    return patched
+
+
 def evict_unloadable_module_proxies() -> List[str]:
     """Drop `sys.modules` entries that raise on plain attribute access.
 

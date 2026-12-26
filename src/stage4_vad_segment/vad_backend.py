@@ -14,6 +14,8 @@ from typing import List, Protocol, Tuple
 
 import numpy as np
 
+from src.device import resolve_device
+
 # Silero VAD only supports these two sample rates.
 SUPPORTED_SAMPLE_RATES = (8000, 16000)
 
@@ -31,12 +33,12 @@ class SileroVadBackend:
         min_speech_duration_ms: int = 250,
         min_silence_duration_ms: int = 300,
         speech_pad_ms: int = 30,
-        device: str = "cpu",
+        device: str = "auto",
     ):
         import torch
         from silero_vad import get_speech_timestamps, load_silero_vad
 
-        self._device = torch.device(device)
+        self._device = torch.device(resolve_device(device))
         self._model = load_silero_vad().to(self._device)
         self._get_speech_timestamps = get_speech_timestamps
         self._threshold = threshold
